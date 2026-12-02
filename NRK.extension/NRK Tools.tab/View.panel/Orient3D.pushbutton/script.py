@@ -1,35 +1,69 @@
 # -*- coding: utf-8 -*-
 __title__ = u"Orient\n3D"
-__doc__ = (u"Orient to View ของแปลนที่เปิดอยู่: ตั้ง Section Box ของ 3D view "
-           u"ให้ตรงกับ Crop Region / View Range ของแปลนนั้น แล้วเปิด 3D ให้เลย")
+__doc__ = (u"ตั้ง Section Box ของ 3D view ให้ตรงกับ Crop Region ของแปลนที่เปิดอยู่ "
+           u"ความสูงตั้งแต่ Top ถึง View Depth ของ View Range แล้วเปิด 3D ให้เลย "
+           u"(เลือก 3D view ปลายทางได้ และจำค่าล่าสุดไว้)")
 
 # สคริปต์นี้ไม่มี shebang จึงรันด้วย IronPython engine ของ pyRevit
-# (เลี่ยง error '3.12.3' ของ CPython engine) ถ้าอยากใช้ CPython3 ให้เติมบรรทัด
-# shebang ของ python3 เป็นบรรทัดแรกสุดของไฟล์ โค้ดข้างล่างรองรับทั้งสองแบบ
 
-from pyrevit import revit, DB, forms
+import re
+import io
+import json
+from pyrevit import revit, DB, forms, script
 
 doc = revit.doc
 uidoc = revit.uidoc
 
-# ชื่อ 3D view ที่ใช้ซ้ำทุกครั้ง = ชื่อ default 3D ของ Revit ตาม user ที่ login อยู่
-# (โปรเจกต์ Workshared: {3D - username} / ไม่ใช่ Workshared: {3D})
-# หมายเหตุ: ใช้สำหรับ "ค้นหา" เท่านั้น ห้ามเอาไปตั้งชื่อ view ผ่าน API เพราะมี { }
 VIEW_NAME = (u"{3D - " + doc.Application.Username + u"}") if doc.IsWorkshared else u"{3D}"
-# ชื่อสำรองตอนต้องสร้าง view ใหม่ ห้ามมี \ : { } [ ] | ; < > ? ` ~
-import re
+
+
 def _safe(s):
     return re.sub(u"[\\\\:{}\\[\\]|;<>?`~]", u"", s).strip()
+
+
 FALLBACK_NAME = u"3D - " + _safe(doc.Application.Username or u"Orient")
 LOOK_DOWN = True    # True = มองจากด้านบนเหมือนแปลน, False = คงมุมกล้อง 3D เดิม
 PAD_FT = 0.0        # เผื่อขอบ Section Box (หน่วย ft)
-TRIM_PCT = 2.0      # ตัด element ที่อยู่ไกลสุดขอบออกด้านละ x% (เฉพาะกรณีไม่ได้เปิด Crop) 0 = ไม่ตัด
+TRIM_PCT = 2.0      # ตัด element ที่อยู่ไกลสุดขอบออกด้านละ x% (เฉพาะกรณีไม่ได้เปิด Crop)
+
+OK_TYPES = (DB.ViewType.FloorPlan, DB.ViewType.CeilingPlan, DB.ViewType.EngineeringPlan)
+
+NEW_3D_LABEL = u"+ สร้าง 3D ใหม่ (ชื่อ: {})".format(FALLBACK_NAME)
 
 
+# ---------------------------------------------------------------- Settings
+SETTINGS_FILE = script.get_data_file("orient3d_lastsetting", "json")
+
+
+def load_settings():
+    try:
+        with io.open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            return json.loads(f.read())
+    except Exception:
+        return {}
+
+
+def save_settings(data):
+    try:
+        with io.open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- Source plan
+def get_active_plan():
+    view = doc.ActiveView
+    if not (isinstance(view, DB.ViewPlan) and view.ViewType in OK_TYPES):
+        forms.alert(u"เปิดแปลน (Floor / Ceiling / Structural Plan) ก่อนแล้วค่อยกดปุ่มนี้ครับ",
+                    exitscript=True)
+    return view
+
+
+# ---------------------------------------------------------------- Geometry
 def get_xy_bounds(view, zmin, zmax):
     """คืน (xmin, ymin, xmax, ymax) ในพิกัดโมเดล"""
     if view.CropBoxActive:
-        # Crop Region อยู่ในพิกัดของ view -> แปลงเป็นพิกัดโมเดลด้วย Transform
         cb = view.CropBox
         t = cb.Transform
         xs, ys = [], []
@@ -40,8 +74,6 @@ def get_xy_bounds(view, zmin, zmax):
                 ys.append(p.Y)
         return min(xs), min(ys), max(xs), max(ys)
 
-    # ไม่ได้เปิด Crop -> ใช้ขอบเขตของ element (เฉพาะ Model category) ที่เห็นในแปลน
-    # เอาเฉพาะที่อยู่ในช่วงความสูงของ View Range แล้วตัด element ที่หลุดไกลออกไป
     items = []
     col = DB.FilteredElementCollector(doc, view.Id).WhereElementIsNotElementType()
     for el in col:
@@ -74,7 +106,7 @@ def get_xy_bounds(view, zmin, zmax):
 
 
 def get_z_range(view):
-    """คืน (zmin, zmax, used_fallback) จาก View Range ทั้ง 4 ระนาบ"""
+    """คืน (zmin, zmax, used_fallback) โดยใช้เฉพาะ Top (บน) และ View Depth (ล่าง)"""
     vr = view.GetViewRange()
     elevs = sorted(l.Elevation for l in DB.FilteredElementCollector(doc).OfClass(DB.Level))
     gen = view.GenLevel
@@ -88,40 +120,30 @@ def get_z_range(view):
         lower = [e for e in elevs if e < b - 1e-6]
         return max(lower) if lower else b - 3.0
 
-    planes = (
-        (DB.PlanViewPlane.TopClipPlane, True),
-        (DB.PlanViewPlane.CutPlane, True),
-        (DB.PlanViewPlane.BottomClipPlane, False),
-        (DB.PlanViewPlane.ViewDepthPlane, False),
-    )
-    zs = []
-    fallback = False
-    for plane, upward in planes:
+    def plane_z(plane, upward):
         lvl = None
         try:
             lvl = doc.GetElement(vr.GetLevelId(plane))
         except Exception:
             pass
         if lvl is not None and isinstance(lvl, DB.Level):
-            zs.append(lvl.Elevation + vr.GetOffset(plane))
-        else:
-            # Unlimited / Level Above / Level Below -> ประมาณจาก Level ถัดไป
-            zs.append(above(base) if upward else below(base))
-            fallback = True
-    zmin, zmax = min(zs), max(zs)
+            return lvl.Elevation + vr.GetOffset(plane), False
+        return (above(base) if upward else below(base)), True
+
+    ztop, fb1 = plane_z(DB.PlanViewPlane.TopClipPlane, True)
+    zdepth, fb2 = plane_z(DB.PlanViewPlane.ViewDepthPlane, False)
+
+    zmin, zmax = min(ztop, zdepth), max(ztop, zdepth)
     if zmax - zmin < 0.01:
         zmax = zmin + 1.0
-    return zmin, zmax, fallback
+    return zmin, zmax, (fb1 or fb2)
 
 
-def find_view3d():
-    cands = [v for v in DB.FilteredElementCollector(doc).OfClass(DB.View3D)
-             if not v.IsTemplate]
-    # 1) ชื่อตรงกับ user เป๊ะ
+# ---------------------------------------------------------------- 3D view
+def find_default_view3d(cands):
     for v in cands:
         if v.Name == VIEW_NAME:
             return v
-    # 2) view สำรองของ user นี้ที่เคยสร้างไว้ (ไม่แตะ view ของคนอื่น)
     for v in cands:
         if v.Name == FALLBACK_NAME:
             return v
@@ -137,16 +159,58 @@ def create_view3d():
     if vft is None:
         return None
     v3 = DB.View3D.CreateIsometric(doc, vft.Id)
-    v3.Name = FALLBACK_NAME   # ห้ามใช้ VIEW_NAME ตรงนี้ เพราะมี { } แล้ว Revit จะ error
+    v3.Name = FALLBACK_NAME
     return v3
 
 
+def pick_target_view3d(settings):
+    """ให้ผู้ใช้เลือก 3D view ปลายทาง คืน (View3D หรือ None ถ้าต้องสร้างใหม่)"""
+    cands = [v for v in DB.FilteredElementCollector(doc).OfClass(DB.View3D)
+             if not v.IsTemplate]
+
+    last_view = None
+    last_uid = settings.get("view3d_uid")
+    if last_uid:
+        try:
+            el = doc.GetElement(last_uid)
+            if el is not None and isinstance(el, DB.View3D) and not el.IsTemplate:
+                last_view = el
+        except Exception:
+            last_view = None
+
+    # ถ้าไม่เคยเลือกมาก่อน ให้ default 3D ของ user ขึ้นบนสุด
+    if last_view is None:
+        last_view = find_default_view3d(cands)
+
+    mapping = {}
+    for v in cands:
+        key = v.Name
+        if last_view is not None and v.Id == last_view.Id:
+            key = u"★ " + key
+        mapping[key] = v
+
+    names = sorted(mapping.keys(), key=lambda k: (not k.startswith(u"★"), k.lower()))
+
+    # ถ้าไม่มี default/last เลย ให้ "สร้างใหม่" อยู่บนสุด
+    if last_view is None:
+        names = [NEW_3D_LABEL] + names
+    else:
+        names = names + [NEW_3D_LABEL]
+
+    chosen = forms.SelectFromList.show(names, title=u"เลือก 3D view ปลายทาง",
+                                       button_name=u"ตกลง", multiselect=False)
+    if not chosen:
+        script.exit()
+    if chosen == NEW_3D_LABEL:
+        return None
+    return mapping[chosen]
+
+
+# ---------------------------------------------------------------- Main
 def main():
-    view = doc.ActiveView
-    ok_types = (DB.ViewType.FloorPlan, DB.ViewType.CeilingPlan, DB.ViewType.EngineeringPlan)
-    if not isinstance(view, DB.ViewPlan) or view.ViewType not in ok_types:
-        forms.alert(u"เปิดแปลน (Floor / Ceiling / Structural Plan) ก่อนแล้วค่อยกดปุ่มนี้ครับ",
-                    exitscript=True)
+    settings = load_settings()
+    view = get_active_plan()
+    v3_target = pick_target_view3d(settings)
 
     zmin, zmax, fallback = get_z_range(view)
     bounds = get_xy_bounds(view, zmin, zmax)
@@ -158,13 +222,15 @@ def main():
     t = DB.Transaction(doc, "Orient 3D to plan")
     t.Start()
     try:
-        v3 = find_view3d()
+        v3 = v3_target
         if v3 is None:
-            v3 = create_view3d()
+            # ถ้ามี view สำรองชื่อเดียวกันอยู่แล้วให้ใช้ซ้ำ ไม่สร้างซ้ำ
+            existing = [v for v in DB.FilteredElementCollector(doc).OfClass(DB.View3D)
+                        if not v.IsTemplate and v.Name == FALLBACK_NAME]
+            v3 = existing[0] if existing else create_view3d()
         if v3 is None:
             raise Exception(u"ไม่พบ View Family Type แบบ 3D ในโปรเจกต์")
 
-        # ถ้า 3D ถูกล็อกมุมมองไว้ ต้องปลดก่อนถึงจะเปลี่ยนมุมกล้องได้
         try:
             if v3.IsLocked:
                 v3.Unlock()
@@ -174,7 +240,6 @@ def main():
         bb = DB.BoundingBoxXYZ()
         bb.Min = DB.XYZ(xmin - PAD_FT, ymin - PAD_FT, zmin)
         bb.Max = DB.XYZ(xmax + PAD_FT, ymax + PAD_FT, zmax)
-        # ปิดแล้วเปิดใหม่ เพื่อให้ Revit สร้างตัวกล่อง (Section Box element) ขึ้นมาใหม่ให้เห็น
         v3.IsSectionBoxActive = False
         doc.Regenerate()
         v3.SetSectionBox(bb)
@@ -189,7 +254,11 @@ def main():
         t.RollBack()
         forms.alert(u"สร้าง/อัปเดต 3D ไม่สำเร็จ:\n{}".format(ex), exitscript=True)
 
-    # สลับไปเปิด 3D หลังปิด transaction แล้ว แล้ว Zoom to Fit
+    # สำเร็จแล้วค่อย Save Last Setting
+    settings["view3d_uid"] = v3.UniqueId
+    settings["view3d_name"] = v3.Name
+    save_settings(settings)
+
     try:
         uidoc.ActiveView = v3
     except Exception:
@@ -200,8 +269,8 @@ def main():
             break
 
     if fallback:
-        forms.alert(u"View Range ของแปลนนี้เป็น Unlimited / Level Above-Below\n"
-                    u"ความสูง Section Box จึงประมาณจาก Level ถัดไปแทนครับ")
+        forms.alert(u"Top หรือ View Depth ของแปลนนี้เป็น Unlimited\n"
+                    u"ความสูง Section Box จึงประมาณจาก Level ถัดไป/ก่อนหน้าแทนครับ")
 
 
 main()
