@@ -92,6 +92,24 @@ COLORS = {
     "bot": (251, 140, 0),
     "depth": (142, 36, 170),
 }
+# ชุดสีสำเร็จรูป (R, G, B)
+PALETTES = {
+    "default": dict(COLORS),
+    "okabe": {      # Okabe-Ito: แยกออกได้แม้ตาบอดสี
+        "top": (213, 94, 0), "cut": (0, 114, 178),
+        "bot": (0, 158, 115), "depth": (204, 121, 167),
+    },
+    "blue": {       # โทนน้ำเงินไล่เฉดจากเข้ม (บน) ไปอ่อน (ล่าง)
+        "top": (13, 71, 161), "cut": (33, 150, 243),
+        "bot": (100, 181, 246), "depth": (160, 200, 235),
+    },
+}
+PALETTE_NAMES = [
+    ("default", u"ค่าเริ่มต้น (แดง/น้ำเงิน/ส้ม/ม่วง)"),
+    ("okabe", u"ตาบอดสีแยกได้ (Okabe-Ito)"),
+    ("blue", u"โทนน้ำเงินไล่เฉด"),
+    ("custom", u"กำหนดเอง"),
+]
 # ตัวเลือกพิเศษที่แต่ละระนาบมีใน Revit
 SPECIALS = {
     "top": ["above", "unlimited"],
@@ -202,6 +220,132 @@ class _Buf(object):
     pass
 
 
+# --------------------------------------------------------------------------
+# สร้างรูปทรงของระนาบ (Python ล้วน แยกจาก Revit เพื่อให้ทดสอบง่าย)
+# --------------------------------------------------------------------------
+def _unit2(ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    L = (dx * dx + dy * dy) ** 0.5
+    if L < 1e-9:
+        return 0.0, 0.0
+    return dx / L, dy / L
+
+
+def _shrink(poly, d):
+    """หดรูปสี่เหลี่ยมเข้าด้านในระยะ d ตามแนวขอบ (มุมฉาก)"""
+    if d <= 0:
+        return list(poly)
+    n = len(poly)
+    sides = []
+    for i in range(n):
+        a, b = poly[i], poly[(i + 1) % n]
+        sides.append(((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5)
+    d = min(d, 0.45 * min(sides))
+    out = []
+    for i in range(n):
+        p, nx, pv = poly[i], poly[(i + 1) % n], poly[i - 1]
+        u1 = _unit2(p[0], p[1], nx[0], nx[1])
+        u2 = _unit2(p[0], p[1], pv[0], pv[1])
+        out.append((p[0] + d * (u1[0] + u2[0]), p[1] + d * (u1[1] + u2[1])))
+    return out
+
+
+def _lerp2(p, q, t):
+    return (p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t)
+
+
+def _dash_segments(L, dash, gap):
+    segs, pos = [], 0.0
+    while pos < L:
+        segs.append((pos / L, min(pos + dash, L) / L))
+        pos += dash + gap
+    return segs
+
+
+def build_geometry(rect, planes, keys, alpha, border_ft, highlight, show_zones):
+    """คืน (verts, tris)
+    verts = [(x, y, z, r, g, b, transparency)], tris = [(i0, i1, i2)]
+    planes = [(z, (r, g, b))] เรียงตาม keys; transparency 0 = ทึบ .. 255 = ใสหมด"""
+    verts, tris = [], []
+
+    def quad(pts, col, t):
+        t = max(0, min(255, int(t)))
+        base = len(verts)
+        for (x, y, z) in pts:
+            verts.append((x, y, z, int(col[0]), int(col[1]), int(col[2]), t))
+        # สองด้าน (ไม่พึ่งการ cull)
+        tris.append((base, base + 1, base + 2))
+        tris.append((base, base + 2, base + 3))
+        tris.append((base, base + 2, base + 1))
+        tris.append((base, base + 3, base + 2))
+
+    n = len(planes)
+    if n == 0:
+        return verts, tris
+    w = max(float(border_ft), 0.01)
+    zs = [p[0] for p in planes]
+    m = len(rect)
+
+    # --- ผนังโซนช่วงระดับ + เสามุม (วาดก่อน ให้แผ่นระนาบทับด้านบน) ---
+    if show_zones and n == 4:
+        def wall_ring(z0, z1, col, t):
+            if z1 - z0 < 1e-4:
+                return
+            for i in range(m):
+                a, b = rect[i], rect[(i + 1) % m]
+                quad([(a[0], a[1], z0), (b[0], b[1], z0),
+                      (b[0], b[1], z1), (a[0], a[1], z1)], col, t)
+        zt, zb, zd = zs[0], zs[2], zs[3]
+        wall_ring(zb, zt, (76, 175, 80), 240)       # ช่วงที่แปลนมองเห็นปกติ
+        wall_ring(zd, zb, (96, 125, 139), 236)      # ช่วง View Depth
+        lo, hi = min(zs), max(zs)
+        pw = w * 0.5
+        for (x, y) in rect:
+            quad([(x - pw, y, lo), (x + pw, y, lo), (x + pw, y, hi), (x - pw, y, hi)],
+                 (90, 90, 90), 90)
+            quad([(x, y - pw, lo), (x, y + pw, lo), (x, y + pw, hi), (x, y - pw, hi)],
+                 (90, 90, 90), 90)
+
+    # ระนาบที่ z เท่ากัน -> ตัวหลังหดเข้าด้านใน เห็นกรอบซ้อนกัน ไม่ทับจนสีเดียว
+    seen, inset = {}, []
+    for z in zs:
+        key = int(round(z * 1000))
+        idx = seen.get(key, 0)
+        seen[key] = idx + 1
+        inset.append(idx * 2.6 * w)
+
+    for i in range(n):
+        key = keys[i] if i < len(keys) else None
+        z, col = planes[i]
+        is_hl = (highlight is not None and highlight == key)
+        dim = (highlight is not None and not is_hl)
+        if is_hl:
+            ft, bt, ww = alpha * 0.55, 0, w * 1.6
+        elif dim:
+            ft, bt, ww = min(252, alpha + (255 - alpha) * 0.45), 125, w
+        else:
+            ft, bt, ww = alpha, 55, w
+        out_poly = _shrink(rect, inset[i])
+        in_poly = _shrink(rect, inset[i] + ww)
+        # เนื้อในแผ่น (อยู่ในกรอบ ไม่ซ้อนกับกรอบ -> ไม่มี z-fighting)
+        quad([(x, y, z) for (x, y) in in_poly], col, ft)
+        # กรอบ: แถบสามเหลี่ยม (Top/Bottom เป็นเส้นประ, Cut/Depth เป็นเส้นทึบ)
+        dashed = key in ("top", "bot")
+        for e in range(len(out_poly)):
+            o0, o1 = out_poly[e], out_poly[(e + 1) % len(out_poly)]
+            i0, i1 = in_poly[e], in_poly[(e + 1) % len(in_poly)]
+            L = ((o1[0] - o0[0]) ** 2 + (o1[1] - o0[1]) ** 2) ** 0.5
+            if L < 1e-6:
+                continue
+            segs = _dash_segments(L, 8 * ww, 5 * ww) if (dashed and L > 8 * ww) else [(0.0, 1.0)]
+            for (ta, tb) in segs:
+                a0, a1 = _lerp2(o0, o1, ta), _lerp2(o0, o1, tb)
+                b0, b1 = _lerp2(i0, i1, ta), _lerp2(i0, i1, tb)
+                quad([(a0[0], a0[1], z), (a1[0], a1[1], z),
+                      (b1[0], b1[1], z), (b0[0], b0[1], z)], col, bt)
+    return verts, tris
+
+
 class PlaneServer(IDirectContext3DServer):
     def __init__(self, guid):
         self._guid = guid
@@ -222,6 +366,10 @@ class PlaneServer(IDirectContext3DServer):
         self.n_can_3d = 0       # จำนวนครั้งที่ Revit ถามถึง 3D view ของเรา
         self.views = {}         # "ชื่อ view#id" -> จำนวนครั้งที่ถูกถาม
         self.alpha = 217        # ความโปร่งใส 0 (ทึบ) .. 255 (ใส)
+        self.border_ft = 0.5    # ความกว้างกรอบ (ฟุต)
+        self.highlight = None   # key ของระนาบที่ไฮไลต์
+        self.show_zones = True  # ผนังโซนช่วงระดับ + เสามุม
+        self.diag_on = False    # เก็บข้อมูลวินิจฉัยเฉพาะตอนเปิดแถบ "วินิจฉัย"
 
     # ---- IExternalServer ----
     def GetServerId(self):
@@ -253,29 +401,24 @@ class PlaneServer(IDirectContext3DServer):
         _restore()
         try:
             self.n_can += 1
-            self.last_seen = u"{} (id {}, {})".format(
-                view.Name, eid_val(view.Id), view.ViewType)
             vid = eid_val(view.Id)
-            try:
-                key = u"{}#{}".format(view.Name, vid)
-                self.views[key] = self.views.get(key, 0) + 1
-            except Exception:
-                pass
             ok = self._view_val is not None and vid == self._view_val
             if not ok:
-                # กันกรณี Revit ส่ง view คนละ id แต่ชื่อเดียวกัน
+                # กันกรณี Revit ส่ง view คนละ id แต่ชื่อเดียวกัน (เช็กเฉพาะ 3D view)
                 try:
-                    ok = (view.Name == VIEW3D_NAME and
-                          str(view.ViewType) == "ThreeD")
+                    ok = (str(view.ViewType) == "ThreeD" and view.Name == VIEW3D_NAME)
                 except Exception:
                     ok = False
-            if vid == self._view_val or ok:
-                self.n_can_3d += 1
-                if self.n_can_3d <= 15:
-                    log("CanExecute 3D #{}: view={} target={} -> {}".format(
-                        self.n_can_3d, vid, self._view_val, ok))
             if ok:
                 self.n_can_true += 1
+                self.n_can_3d += 1
+                if self.n_can_3d <= 3:
+                    log("CanExecute 3D #{}: view={} target={} -> {}".format(
+                        self.n_can_3d, vid, self._view_val, ok))
+            if self.diag_on:            # งานเสริมเฉพาะตอนเปิดดูวินิจฉัย
+                self.last_seen = u"{} (id {}, {})".format(view.Name, vid, view.ViewType)
+                key = u"{}#{}".format(view.Name, vid)
+                self.views[key] = self.views.get(key, 0) + 1
             return ok
         except Exception:
             self.last_err = traceback.format_exc()
@@ -350,6 +493,17 @@ class PlaneServer(IDirectContext3DServer):
         self.alpha = max(0, min(254, int(transparency)))
         self._dirty = True
 
+    def set_style(self, border_ft=None, show_zones=None):
+        if border_ft is not None:
+            self.border_ft = max(0.01, float(border_ft))
+        if show_zones is not None:
+            self.show_zones = bool(show_zones)
+        self._dirty = True
+
+    def set_highlight(self, key):
+        self.highlight = key
+        self._dirty = True
+
     def set_view(self, view_id):
         self._view_val = eid_val(view_id)
 
@@ -360,69 +514,34 @@ class PlaneServer(IDirectContext3DServer):
     def _rebuild(self):
         rect, planes = self._data
         self._bufs = []
-        n = len(planes)
-        if n == 0:
+        verts, tris = build_geometry(rect, planes, KEYS, self.alpha, self.border_ft,
+                                     self.highlight, self.show_zones)
+        nv, nt = len(verts), len(tris)
+        if nv == 0 or nt == 0:
             self._dirty = False
             return
         vsize = VertexPositionColored.GetSizeInFloats()
-
-        # --- สามเหลี่ยม (แผ่นโปร่งใส 2 ด้าน) ---
-        vb = VertexBuffer(n * 4 * vsize)
-        vb.Map(n * 4 * vsize)
+        vb = VertexBuffer(nv * vsize)
+        vb.Map(nv * vsize)
         vs = vb.GetVertexStreamPositionColored()
-        for z, (r, g, b) in planes:
-            col = ColorWithTransparency(r, g, b, int(self.alpha))
-            for (x, y) in rect:
-                vs.AddVertex(VertexPositionColored(XYZ(x, y, z), col))
+        for (x, y, z, r, g, b, t) in verts:
+            vs.AddVertex(VertexPositionColored(XYZ(x, y, z), ColorWithTransparency(r, g, b, t)))
         vb.Unmap()
         isize = IndexTriangle.GetSizeInShortInts()
-        ib = IndexBuffer(n * 4 * isize)
-        ib.Map(n * 4 * isize)
+        ib = IndexBuffer(nt * isize)
+        ib.Map(nt * isize)
         ist = ib.GetIndexStreamTriangle()
-        for i in range(n):
-            o = i * 4
-            ist.AddTriangle(IndexTriangle(o, o + 1, o + 2))
-            ist.AddTriangle(IndexTriangle(o, o + 2, o + 3))
-            ist.AddTriangle(IndexTriangle(o, o + 2, o + 1))
-            ist.AddTriangle(IndexTriangle(o, o + 3, o + 2))
+        for (a, b_, c) in tris:
+            ist.AddTriangle(IndexTriangle(a, b_, c))
         ib.Unmap()
-        t = _Buf()
-        t.vb, t.vcount = vb, n * 4          # จำนวน vertex (ไม่ใช่จำนวน float)
-        t.ib, t.icount = ib, n * 4 * isize
-        t.vf = VertexFormat(VertexFormatBits.PositionColored)
-        t.eff = EffectInstance(VertexFormatBits.PositionColored)
-        t.ptype = PrimitiveType.TriangleList
-        t.prims = n * 4
-        self._bufs.append(t)
-
-        # --- เส้นขอบ (ทึบ) ---
-        vb2 = VertexBuffer(n * 4 * vsize)
-        vb2.Map(n * 4 * vsize)
-        vs2 = vb2.GetVertexStreamPositionColored()
-        for z, (r, g, b) in planes:
-            col = ColorWithTransparency(r, g, b, 0)
-            for (x, y) in rect:
-                vs2.AddVertex(VertexPositionColored(XYZ(x, y, z), col))
-        vb2.Unmap()
-        lsize = IndexLine.GetSizeInShortInts()
-        ib2 = IndexBuffer(n * 4 * lsize)
-        ib2.Map(n * 4 * lsize)
-        ils = ib2.GetIndexStreamLine()
-        for i in range(n):
-            o = i * 4
-            ils.AddLine(IndexLine(o, o + 1))
-            ils.AddLine(IndexLine(o + 1, o + 2))
-            ils.AddLine(IndexLine(o + 2, o + 3))
-            ils.AddLine(IndexLine(o + 3, o))
-        ib2.Unmap()
-        l = _Buf()
-        l.vb, l.vcount = vb2, n * 4         # จำนวน vertex (ไม่ใช่จำนวน float)
-        l.ib, l.icount = ib2, n * 4 * lsize
-        l.vf = VertexFormat(VertexFormatBits.PositionColored)
-        l.eff = EffectInstance(VertexFormatBits.PositionColored)
-        l.ptype = PrimitiveType.LineList
-        l.prims = n * 4
-        self._bufs.append(l)
+        buf = _Buf()
+        buf.vb, buf.vcount = vb, nv                 # จำนวน vertex (ไม่ใช่จำนวน float)
+        buf.ib, buf.icount = ib, nt * isize
+        buf.vf = VertexFormat(VertexFormatBits.PositionColored)
+        buf.eff = EffectInstance(VertexFormatBits.PositionColored)
+        buf.ptype = PrimitiveType.TriangleList
+        buf.prims = nt
+        self._bufs.append(buf)
         self._dirty = False
 
     def _flush(self, b):
@@ -620,7 +739,6 @@ def build_picker_xaml():
                  Text="ครั้งต่อไปใช้ View นี้เลย ไม่ต้องถามอีก (เปลี่ยนได้จากปุ่ม เลือก / เปลี่ยน 3D View ในหน้าต่างหลัก)"/>
     </CheckBox>
     <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
-      <Button x:Name="BtnNew" Content="สร้าง 3D view ใหม่ (ชั่วคราว)" Padding="10,5" Margin="0,0,6,0"/>
       <Button x:Name="BtnOk" Content="ตกลง" Padding="18,5" Margin="0,0,6,0" IsDefault="True"/>
       <Button x:Name="BtnCancel" Content="ยกเลิก" Padding="14,5" IsCancel="True"/>
     </StackPanel>
@@ -642,7 +760,6 @@ class ViewPicker(forms.WPFWindow):
         self.ctl("TxtSearch").TextChanged += self._on_text
         self.ctl("BtnSearch").Click += self._on_search
         self.ctl("BtnOk").Click += self._on_ok
-        self.ctl("BtnNew").Click += self._on_new
         self.ctl("BtnCancel").Click += self._on_cancel
         self.ctl("Lst").MouseDoubleClick += self._on_dbl
         self.Loaded += self._on_loaded
@@ -786,74 +903,156 @@ def build_xaml():
     rows = ""
     for k in KEYS:
         r, g, b = COLORS[k]
+        extra = u""
+        if k == "cut":
+            extra = (u'<CheckBox x:Name="ChkLinkTop" Content="ผูกกับ Top" Margin="8,0,0,0" '
+                     u'VerticalAlignment="Center" ToolTip="ปรับ Top แล้ว Cut Plane ตามไปด้วย (และกลับกัน)"/>')
+        elif k == "depth":
+            extra = (u'<CheckBox x:Name="ChkLinkBot" Content="ผูกกับ Bottom" Margin="8,0,0,0" '
+                     u'VerticalAlignment="Center" ToolTip="ปรับ Bottom แล้ว View Depth ตามไปด้วย (และกลับกัน)"/>')
         rows += u"""
-        <Border BorderBrush="#DDDDDD" BorderThickness="0,0,0,1" Padding="0,8,0,8">
+        <Border x:Name="Row_{k}" Background="Transparent" BorderBrush="#DDDDDD"
+                BorderThickness="0,0,0,1" Padding="0,5,0,5">
           <StackPanel>
             <StackPanel Orientation="Horizontal">
-              <Rectangle Width="14" Height="14" Margin="0,0,8,0" Fill="#{r:02X}{g:02X}{b:02X}"/>
-              <TextBlock Text="{label}" FontWeight="Bold" Width="170"/>
-              <TextBlock x:Name="Lbl_{k}" Foreground="#666666"/>
+              <Border x:Name="Clr_{k}" Width="24" Height="16" Margin="0,0,8,0" CornerRadius="3"
+                      BorderBrush="#666666" BorderThickness="1" Cursor="Hand"
+                      ToolTip="คลิกเพื่อเปลี่ยนสีของระนาบนี้"/>
+              <TextBlock Text="{label}" FontWeight="Bold" Width="170" VerticalAlignment="Center"/>
+              <TextBlock x:Name="Lbl_{k}" Foreground="#666666" Width="92" VerticalAlignment="Center"/>
+              {extra}
             </StackPanel>
-            <ComboBox x:Name="Cmb_{k}" Margin="0,4,0,0"/>
-            <Grid Margin="0,4,0,0">
+            <Grid Margin="0,3,0,0">
               <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="215"/>
                 <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="72"/>
+                <ColumnDefinition Width="58"/>
                 <ColumnDefinition Width="28"/>
               </Grid.ColumnDefinitions>
-              <Slider x:Name="Sld_{k}" Grid.Column="0" Minimum="-6000" Maximum="6000"
-                      TickFrequency="10" IsSnapToTickEnabled="True" VerticalAlignment="Center"/>
-              <TextBox x:Name="Txt_{k}" Grid.Column="1" Margin="6,0,0,0" TextAlignment="Right"/>
-              <TextBlock Grid.Column="2" Text="มม." Margin="4,0,0,0" VerticalAlignment="Center"/>
+              <ComboBox x:Name="Cmb_{k}" Grid.Column="0"/>
+              <Slider x:Name="Sld_{k}" Grid.Column="1" Minimum="-6000" Maximum="6000"
+                      TickFrequency="10" IsSnapToTickEnabled="True" Margin="8,0,0,0" VerticalAlignment="Center"/>
+              <TextBox x:Name="Txt_{k}" Grid.Column="2" Margin="6,0,0,0" TextAlignment="Right"/>
+              <TextBlock Grid.Column="3" Text="มม." Margin="4,0,0,0" VerticalAlignment="Center"/>
             </Grid>
           </StackPanel>
-        </Border>""".format(k=k, r=r, g=g, b=b, label=LABELS[k])
+        </Border>""".format(k=k, r=r, g=g, b=b, label=LABELS[k], extra=extra)
 
     return u"""
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="View Range 3D" Width="440" SizeToContent="Height"
+        Title="View Range 3D" Width="540" SizeToContent="Height"
         Topmost="True" WindowStartupLocation="Manual" Left="60" Top="90"
         ResizeMode="CanMinimize" FontSize="12">
-  <StackPanel Margin="14">
-    <TextBlock x:Name="TxtPlan" FontWeight="Bold" FontSize="14" TextWrapping="Wrap"/>
-    <Grid Margin="0,6,0,0">
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*"/>
-        <ColumnDefinition Width="Auto"/>
-      </Grid.ColumnDefinitions>
-      <TextBlock x:Name="TxtView3D" Grid.Column="0" VerticalAlignment="Center" TextWrapping="Wrap"/>
-      <Button x:Name="BtnPick" Grid.Column="1" Content="เลือก / เปลี่ยน 3D View..." Padding="8,3" Margin="6,0,0,0"/>
-    </Grid>
-    <TextBlock x:Name="TxtWarn" Foreground="#C62828" TextWrapping="Wrap" Margin="0,4,0,0"/>
-    {rows}
-    <Grid Margin="0,8,0,0">
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="Auto"/>
-        <ColumnDefinition Width="*"/>
-        <ColumnDefinition Width="44"/>
-      </Grid.ColumnDefinitions>
-      <TextBlock Grid.Column="0" Text="ความโปร่งใสของแผ่น" VerticalAlignment="Center"/>
-      <Slider x:Name="SldAlpha" Grid.Column="1" Minimum="0" Maximum="99" Value="85"
-              TickFrequency="1" IsSnapToTickEnabled="True" Margin="8,0,0,0" VerticalAlignment="Center"/>
-      <TextBlock x:Name="TxtAlpha" Grid.Column="2" Text="85%" TextAlignment="Right" VerticalAlignment="Center"/>
-    </Grid>
-    <TextBlock x:Name="TxtStatus" Margin="0,8,0,0" TextWrapping="Wrap"/>
-    <TextBlock x:Name="TxtDiag" Margin="0,6,0,0" Foreground="#888888" FontSize="10"
-               TextWrapping="Wrap"/>
-    <TextBox x:Name="TxtLog" IsReadOnly="True" FontSize="10" Foreground="#555555"
-             TextWrapping="Wrap" MaxHeight="110" VerticalScrollBarVisibility="Auto"
-             Margin="0,6,0,0"/>
-    <CheckBox x:Name="ChkDelete" Content="เมื่อปิด: กลับไปแปลน (และลบ 3D view ถ้าเป็นอันที่สร้างชั่วคราว)"
-              IsChecked="True" Margin="0,8,0,0"/>
-    <Button x:Name="BtnGo3D" Content="ไปที่ 3D view ที่เลือก" Margin="0,10,0,0" Padding="6"/>
-    <UniformGrid Columns="2" Margin="0,6,0,0">
-      <Button x:Name="BtnApply" Content="ใช้ค่ากับแปลน" Margin="0,0,4,4" Padding="6"/>
-      <Button x:Name="BtnReset" Content="โหลดค่าจากแปลนใหม่" Margin="4,0,0,4" Padding="6"/>
-      <Button x:Name="BtnFit" Content="ปรับ Section Box ของ view นี้" Margin="0,0,4,0" Padding="6"/>
-      <Button x:Name="BtnClose" Content="ปิด" Margin="4,0,0,0" Padding="6"/>
-    </UniformGrid>
-  </StackPanel>
+  <DockPanel>
+    <StackPanel DockPanel.Dock="Top" Margin="14,10,14,6">
+      <TextBlock x:Name="TxtPlan" FontWeight="Bold" FontSize="14" TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="TxtLevel" Foreground="#666666" TextTrimming="CharacterEllipsis"/>
+      <TextBlock x:Name="TxtWarn" Foreground="#C62828" TextWrapping="Wrap" Margin="0,4,0,0"/>
+      <Grid Margin="0,6,0,0">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*"/>
+          <ColumnDefinition Width="Auto"/>
+          <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+        <TextBlock x:Name="TxtView3D" Grid.Column="0" VerticalAlignment="Center"
+                   TextTrimming="CharacterEllipsis"/>
+        <Button x:Name="BtnGo3D" Grid.Column="1" Content="ไปที่ 3D view" Padding="8,3" Margin="6,0,0,0"
+                ToolTip="สลับไปที่ 3D view ที่เลือกไว้"/>
+        <Button x:Name="BtnPick" Grid.Column="2" Content="เลือก / เปลี่ยน..." Padding="8,3" Margin="6,0,0,0"/>
+      </Grid>
+      <UniformGrid Columns="3" Margin="0,8,0,0">
+        <Button x:Name="BtnApply" Content="ใช้ค่ากับแปลน" Margin="0,0,3,0" Padding="6" FontWeight="Bold"/>
+        <Button x:Name="BtnReset" Content="โหลดค่าใหม่" Margin="3,0,3,0" Padding="6"/>
+        <Button x:Name="BtnClose" Content="ปิด" Margin="3,0,0,0" Padding="6"/>
+      </UniformGrid>
+      <TextBlock x:Name="TxtStatus" Margin="0,6,0,0" TextWrapping="Wrap"/>
+    </StackPanel>
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+      <StackPanel Margin="14,0,14,12">
+        {rows}
+        <UniformGrid Columns="2" Margin="0,10,0,0">
+          <Button x:Name="BtnSection" Content="ดึงค่าจาก Section Box" Margin="0,0,3,0" Padding="4,6"
+                  ToolTip="Top/Cut = ขอบบนของ Section Box, Bottom/Depth = ขอบล่าง"/>
+          <Button x:Name="BtnFit" Content="ปรับ Section Box ตามระนาบ" Margin="3,0,0,0" Padding="4,6"
+                  ToolTip="ปรับ Section Box ของ 3D view นี้ให้ครอบช่วงระนาบทั้ง 4"/>
+        </UniformGrid>
+        <Grid Margin="0,6,0,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Grid.Column="0" Text="จาก element:" VerticalAlignment="Center" Margin="0,0,8,0"
+                     ToolTip="ใช้ความสูงของ element ที่เลือก (ถ้ายังไม่ได้เลือก จะให้คลิกเลือกใน view)"/>
+          <UniformGrid Grid.Column="1" Columns="3">
+            <Button x:Name="BtnElCut" Content="Cut = กลาง" Margin="0,0,3,0" Padding="4,5"
+                    ToolTip="Cut Plane = กลางความสูงของ element ที่เลือก"/>
+            <Button x:Name="BtnElTop" Content="Top = หัว" Margin="3,0,3,0" Padding="4,5"
+                    ToolTip="Top = ขอบบนของ element ที่เลือก"/>
+            <Button x:Name="BtnElBot" Content="Bottom = ฐาน" Margin="3,0,0,0" Padding="4,5"
+                    ToolTip="Bottom = ขอบล่างของ element ที่เลือก"/>
+          </UniformGrid>
+        </Grid>
+        <Grid Margin="0,10,0,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Grid.Column="0" Text="เมื่อปิดกลับไปที่:" VerticalAlignment="Center" Margin="0,0,8,0"/>
+          <ComboBox x:Name="CmbReturn" Grid.Column="1"/>
+        </Grid>
+        <CheckBox x:Name="ChkDelete" Content="ปิดแล้วกลับไปตามที่เลือก (และลบ 3D view ที่สร้างชั่วคราว)"
+                  IsChecked="True" Margin="0,6,0,0"/>
+        <Expander x:Name="ExpDisplay" Header="การแสดงผล (ความโปร่งใส / ความหนาขอบ / สี)" IsExpanded="False"
+                  Margin="0,10,0,0">
+          <StackPanel Margin="0,4,0,0">
+            <Grid Margin="0,2,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="44"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock Grid.Column="0" Text="ความโปร่งใสของแผ่น" VerticalAlignment="Center"/>
+              <Slider x:Name="SldAlpha" Grid.Column="1" Minimum="0" Maximum="99" Value="85"
+                      TickFrequency="1" IsSnapToTickEnabled="True" Margin="8,0,0,0" VerticalAlignment="Center"/>
+              <TextBlock x:Name="TxtAlpha" Grid.Column="2" Text="85%" TextAlignment="Right" VerticalAlignment="Center"/>
+            </Grid>
+            <Grid Margin="0,6,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="60"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock Grid.Column="0" Text="ความหนาขอบ" VerticalAlignment="Center"/>
+              <Slider x:Name="SldBorder" Grid.Column="1" Minimum="20" Maximum="600" Value="150"
+                      TickFrequency="10" IsSnapToTickEnabled="True" Margin="8,0,0,0" VerticalAlignment="Center"/>
+              <TextBlock x:Name="TxtBorder" Grid.Column="2" Text="150 มม." TextAlignment="Right"
+                         VerticalAlignment="Center"/>
+            </Grid>
+            <Grid Margin="0,6,0,0">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+              </Grid.ColumnDefinitions>
+              <TextBlock Grid.Column="0" Text="ชุดสี" VerticalAlignment="Center"/>
+              <ComboBox x:Name="CmbPalette" Grid.Column="1" Margin="8,0,0,0"/>
+            </Grid>
+            <CheckBox x:Name="ChkZones" Content="แสดงผนังโซนช่วงระดับและเสามุม" IsChecked="True" Margin="0,6,0,0"/>
+          </StackPanel>
+        </Expander>
+        <Expander x:Name="ExpDiag" Header="วินิจฉัย (เปิดเมื่อระนาบไม่ขึ้น)" IsExpanded="False"
+                  Margin="0,6,0,0">
+          <StackPanel>
+            <TextBlock x:Name="TxtDiag" Margin="0,6,0,0" Foreground="#888888" FontSize="10"
+                       TextWrapping="Wrap"/>
+            <TextBox x:Name="TxtLog" IsReadOnly="True" FontSize="10" Foreground="#555555"
+                     TextWrapping="Wrap" MaxHeight="110" VerticalScrollBarVisibility="Auto"
+                     Margin="0,6,0,0"/>
+          </StackPanel>
+        </Expander>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
 </Window>""".format(rows=rows)
 
 
@@ -872,6 +1071,24 @@ class VRWindow(forms.WPFWindow):
             tb.LostFocus += self._mk_text(k)
             tb.KeyDown += self._mk_key(k)
         self.ctl("BtnGo3D").Click += self._safe(lambda: tool.queue_goto3d())
+        self.ctl("ChkLinkTop").Checked += self._safe(lambda: self._on_link("top"))
+        self.ctl("ChkLinkBot").Checked += self._safe(lambda: self._on_link("bot"))
+        self.ctl("BtnElCut").Click += self._safe(lambda: tool.queue_from_element("cut"))
+        self.ctl("BtnElTop").Click += self._safe(lambda: tool.queue_from_element("top"))
+        self.ctl("BtnElBot").Click += self._safe(lambda: tool.queue_from_element("bot"))
+        self.ctl("CmbReturn").SelectionChanged += self._on_return
+        for k in KEYS:
+            hl = self._safe(lambda k=k: tool.set_highlight(k))
+            self.ctl("Row_" + k).MouseEnter += hl
+            for pre in ("Cmb_", "Sld_", "Txt_"):
+                self.ctl(pre + k).GotKeyboardFocus += hl
+            self.ctl("Clr_" + k).MouseLeftButtonUp += self._safe(lambda k=k: tool.pick_color(k))
+        self.MouseLeave += self._safe(lambda: tool.set_highlight(None))
+        self.ctl("SldBorder").ValueChanged += self._safe(lambda: tool.on_style_change())
+        self.ctl("ChkZones").Checked += self._safe(lambda: tool.on_style_change())
+        self.ctl("ChkZones").Unchecked += self._safe(lambda: tool.on_style_change())
+        self.ctl("CmbPalette").SelectionChanged += self._safe(lambda: tool.on_palette())
+        self.ctl("BtnSection").Click += self._safe(lambda: tool.queue_sectionbox())
         self.ctl("SldAlpha").ValueChanged += self._on_alpha
         self.ctl("BtnPick").Click += self._safe(lambda: tool.ui_pick_view())
         self.ctl("BtnApply").Click += self._safe(lambda: tool.queue_apply())
@@ -910,6 +1127,7 @@ class VRWindow(forms.WPFWindow):
             _restore()
             try:
                 if not self._busy:
+                    self._mirror(k)
                     self.tool.changed()
             except Exception:
                 self._report()
@@ -924,6 +1142,7 @@ class VRWindow(forms.WPFWindow):
                 self._busy = True
                 self.ctl("Txt_" + k).Text = str(int(round(self.ctl("Sld_" + k).Value)))
                 self._busy = False
+                self._mirror(k)
                 self.tool.changed()
             except Exception:
                 self._busy = False
@@ -959,13 +1178,73 @@ class VRWindow(forms.WPFWindow):
         except Exception:
             v = self.ctl("Sld_" + k).Value
         self._busy = True
+        try:
+            self._set_offset(k, v)
+        finally:
+            self._busy = False
+        self._mirror(k)
+        self.tool.changed()
+
+    # ---- ผูกค่าคู่ Top<->Cut / Bottom<->View Depth ----
+    _LINK = {"top": ("cut", "ChkLinkTop"), "cut": ("top", "ChkLinkTop"),
+             "bot": ("depth", "ChkLinkBot"), "depth": ("bot", "ChkLinkBot")}
+
+    def _cur_off(self, k):
+        try:
+            return float(self.ctl("Txt_" + k).Text.replace(",", "").strip())
+        except Exception:
+            return self.ctl("Sld_" + k).Value
+
+    def _set_offset(self, k, v):
+        """ตั้ง slider + ช่องกรอก (ผู้เรียกจัดการ _busy เอง)"""
         sld = self.ctl("Sld_" + k)
         lim = max(6000, int(abs(v)) + 1000)
         sld.Minimum, sld.Maximum = -lim, lim
         sld.Value = v
         self.ctl("Txt_" + k).Text = str(int(round(v)))
-        self._busy = False
+
+    def _mirror(self, k):
+        """ถ้าคู่ของ k ถูกผูกไว้ ให้คัดลอก Level + offset ของ k ไปที่คู่"""
+        other, chk = self._LINK[k]
+        if not self.ctl(chk).IsChecked:
+            return
+        idx = self.ctl("Cmb_" + k).SelectedIndex
+        if idx < 0:
+            return
+        kind, lval = self.choices[k][idx]
+        j = None
+        for n, (ik, iv) in enumerate(self.choices[other]):
+            if ik == kind and iv == lval:
+                j = n
+                break
+        if j is None:
+            return              # อีกระนาบไม่มีตัวเลือกนี้ (เช่น Cut ไม่มี Unlimited)
+        was = self._busy
+        self._busy = True
+        try:
+            self.ctl("Cmb_" + other).SelectedIndex = j
+            self._set_offset(other, self._cur_off(k))
+        finally:
+            self._busy = was
+
+    def _on_link(self, primary):
+        if self._busy:
+            return
+        self._mirror(primary)
         self.tool.changed()
+
+    def set_plane(self, k, kind, lval, off_mm):
+        """ตั้ง Level อ้างอิง + offset (มม.) ของระนาบ k (แล้วผูกค่าถ้าติ๊กไว้)"""
+        self._busy = True
+        try:
+            for n, (ik, iv) in enumerate(self.choices[k]):
+                if ik == kind and iv == lval:
+                    self.ctl("Cmb_" + k).SelectedIndex = n
+                    break
+            self._set_offset(k, off_mm)
+        finally:
+            self._busy = False
+        self._mirror(k)
 
     def _on_alpha(self, s, e):
         _restore()
@@ -981,6 +1260,16 @@ class VRWindow(forms.WPFWindow):
     def _on_closing(self, s, e):
         _restore()
         try:
+            self.tool.settings["exp_display"] = bool(self.ctl("ExpDisplay").IsExpanded)
+        except Exception:
+            pass
+        try:
+            if str(self.WindowState) == "Normal":
+                self.tool.settings["win_left"] = float(self.Left)
+                self.tool.settings["win_top"] = float(self.Top)
+        except Exception:
+            pass
+        try:
             save_settings(self.tool.settings)
         except Exception:
             pass
@@ -993,6 +1282,33 @@ class VRWindow(forms.WPFWindow):
         _restore()
         try:
             self.tool.queue_cleanup(self._delete_on_close)
+        except Exception:
+            self._report()
+
+    def refresh_swatches(self, colors):
+        from System.Windows.Media import SolidColorBrush, Color
+        for k in KEYS:
+            r, g, b = colors[k]
+            self.ctl("Clr_" + k).Background = SolidColorBrush(Color.FromRgb(r, g, b))
+
+    def load_return(self, options, idx):
+        self._busy = True
+        cmb = self.ctl("CmbReturn")
+        cmb.Items.Clear()
+        for o in options:
+            cmb.Items.Add(o["label"])
+        cmb.SelectedIndex = idx
+        self._busy = False
+
+    def _on_return(self, s, e):
+        _restore()
+        if self._busy:
+            return
+        try:
+            idx = self.ctl("CmbReturn").SelectedIndex
+            if idx >= 0:
+                self.tool.return_index = idx
+                self.tool.settings["return_to_sheet"] = bool(idx > 0)
         except Exception:
             self._report()
 
@@ -1029,6 +1345,11 @@ class VRWindow(forms.WPFWindow):
             sld.Minimum, sld.Maximum = -lim, lim
             sld.Value = off
             self.ctl("Txt_" + k).Text = str(int(round(off)))
+
+        def _same(a, b):
+            return a[0] == b[0] and a[1] == b[1] and abs(a[2] - b[2]) < 0.5
+        self.ctl("ChkLinkTop").IsChecked = bool(_same(rng["top"], rng["cut"]))
+        self.ctl("ChkLinkBot").IsChecked = bool(_same(rng["bot"], rng["depth"]))
         self._busy = False
 
     def values(self):
@@ -1069,9 +1390,74 @@ class Tool(object):
         self._cleaned = False
         self.active_name = u"?"
         self.activate_err = u""
+        self.colors = dict(COLORS)    # สีของแต่ละระนาบ (ผู้ใช้เปลี่ยนได้)
+        self._hl = None               # ระนาบที่กำลังไฮไลต์
+        self._loading_ui = True       # กัน event ตอนตั้งค่า UI เริ่มต้น
+        self.return_options = []      # ตัวเลือก "กลับไปที่" ตอนปิด
+        self.return_index = 0
         z_all = [l["elev"] for l in self.levels]
         self.z_hi = max(z_all) + 6000.0 / MM
         self.z_lo = min(z_all) - 6000.0 / MM
+
+    # ---- สไตล์ระนาบ: ไฮไลต์ / สี / ความหนาขอบ / โซน ----
+    def set_highlight(self, key):
+        if key == self._hl:
+            return
+        self._hl = key
+        self.server.set_highlight(key)
+        self.request_refresh()
+
+    def on_style_change(self):
+        if self.window is None:
+            return
+        w = self.window
+        mm = int(round(w.ctl("SldBorder").Value))
+        w.ctl("TxtBorder").Text = u"{} มม.".format(mm)
+        zones = bool(w.ctl("ChkZones").IsChecked)
+        self.settings["border_mm"] = mm
+        self.settings["show_zones"] = zones
+        self.server.set_style(border_ft=mm / MM, show_zones=zones)
+        self.request_refresh()
+
+    def _save_colors(self, palette):
+        self.settings["colors"] = dict((k, list(v)) for k, v in self.colors.items())
+        self.settings["palette"] = palette
+
+    def on_palette(self):
+        if self._loading_ui or self.window is None:
+            return
+        idx = self.window.ctl("CmbPalette").SelectedIndex
+        if idx < 0:
+            return
+        name = PALETTE_NAMES[idx][0]
+        if name not in PALETTES:
+            return                     # "กำหนดเอง" ไม่ต้องทำอะไร
+        self.colors = dict(PALETTES[name])
+        self._save_colors(name)
+        self.window.refresh_swatches(self.colors)
+        self.changed()
+
+    def pick_color(self, key):
+        import clr
+        clr.AddReference("System.Windows.Forms")
+        clr.AddReference("System.Drawing")
+        import System.Windows.Forms as WF
+        import System.Drawing as SD
+        dlg = WF.ColorDialog()
+        r, g, b = self.colors[key]
+        dlg.Color = SD.Color.FromArgb(r, g, b)
+        dlg.FullOpen = True
+        if dlg.ShowDialog() == WF.DialogResult.OK:
+            c = dlg.Color
+            self.colors[key] = (int(c.R), int(c.G), int(c.B))
+            self._save_colors("custom")
+            self.window.refresh_swatches(self.colors)
+            self._loading_ui = True
+            try:
+                self.window.ctl("CmbPalette").SelectedIndex = len(PALETTE_NAMES) - 1
+            finally:
+                self._loading_ui = False
+            self.changed()
 
     # ---- queue helper ----
     def post(self, fn):
@@ -1110,7 +1496,7 @@ class Tool(object):
         except Exception:
             log("changed error:\n" + traceback.format_exc())
             return
-        planes = [(zs[k], COLORS[k]) for k in KEYS]
+        planes = [(zs[k], self.colors[k]) for k in KEYS]
         self.server.set_data(self.rect, planes)
 
         w = self.window
@@ -1279,6 +1665,81 @@ class Tool(object):
             log("unregister error:\n" + traceback.format_exc())
 
     # ---- actions ที่ต้องรันใน API context ----
+    def detect_origin(self):
+        """สร้างรายการ 'กลับไปที่' ตอนปิด: แปลนเอง หรือชีทที่มี viewport ของแปลนนี้
+        เลือกค่าเริ่มต้นจากสิ่งที่ตรวจได้ (ผู้ใช้เปลี่ยนเองได้ในหน้าต่าง)"""
+        self.return_options = [
+            {"label": u"แปลนนี้ (แท็บของตัวเอง)", "sheet_id": None, "vp_id": None, "sh_val": None}]
+        self.return_index = 0
+        try:
+            from Autodesk.Revit.DB import ViewSheet, Viewport
+            act = uidoc.ActiveView
+            try:
+                gra = uidoc.ActiveGraphicalView
+            except Exception:
+                gra = None
+            open_ids = set()
+            for uv in uidoc.GetOpenUIViews():
+                open_ids.add(eid_val(uv.ViewId))
+            plan_val = eid_val(self.plan_id)
+            act_sheet_val = eid_val(act.Id) if isinstance(act, ViewSheet) else None
+            opts = []
+            for vp in FilteredElementCollector(doc).OfClass(Viewport):
+                if eid_val(vp.ViewId) != plan_val:
+                    continue
+                sh = doc.GetElement(vp.SheetId)
+                if sh is None:
+                    continue
+                opts.append({
+                    "label": u"ชีท {} - {} (activate view นี้บนชีท)".format(sh.SheetNumber, sh.Name),
+                    "sheet_id": vp.SheetId, "vp_id": vp.Id, "sh_val": eid_val(vp.SheetId)})
+            self.return_options += opts
+            pick = 0
+            for n, o in enumerate(opts, 1):          # 1) API บอกตรงๆ ว่า active คือชีท
+                if o["sh_val"] == act_sheet_val:
+                    pick = n
+                    break
+            if pick == 0:                              # 2) ชีทที่มีแปลนนี้เปิดเป็นแท็บอยู่
+                for n, o in enumerate(opts, 1):
+                    if o["sh_val"] in open_ids:
+                        pick = n
+                        break
+            if pick == 0 and opts and self.settings.get("return_to_sheet"):
+                pick = 1                               # 3) ครั้งก่อนผู้ใช้เลือกกลับชีท
+            self.return_index = pick
+            log("origin: ActiveView={} ({}), ActiveGraphicalView={}, plan_open_as_tab={}, "
+                "open_ids={}, sheets_with_plan={}, default_index={}".format(
+                    act.Name, act.ViewType, gra.Name if gra is not None else None,
+                    plan_val in open_ids, sorted(open_ids), [o["sh_val"] for o in opts], pick))
+        except Exception:
+            log("detect_origin error:\n" + traceback.format_exc())
+
+    def go_back(self, uiapp):
+        """กลับไปที่ที่เลือกไว้ในหน้าต่าง: ชีท (แล้ว activate viewport เดิมซ้ำ) หรือแปลน"""
+        opt = None
+        try:
+            opt = self.return_options[self.return_index]
+        except Exception:
+            opt = None
+        if opt is not None and opt["sheet_id"] is not None:
+            uidoc.ActiveView = doc.GetElement(opt["sheet_id"])
+            try:
+                from System.Collections.Generic import List
+                from Autodesk.Revit.UI import RevitCommandId, PostableCommand
+                ids = List[ElementId]()
+                ids.Add(opt["vp_id"])
+                uidoc.Selection.SetElementIds(ids)
+                cmd_enum = getattr(PostableCommand, "ActivateView", None)
+                if cmd_enum is None:
+                    log("go_back: ไม่พบ PostableCommand.ActivateView -> กลับถึงชีทเท่านั้น")
+                else:
+                    uiapp.PostCommand(RevitCommandId.LookupPostableCommandId(cmd_enum))
+                    log("go_back: กลับชีทและสั่ง Activate View ให้ viewport เดิมแล้ว")
+            except Exception:
+                log("go_back activate-viewport error:\n" + traceback.format_exc())
+        else:
+            uidoc.ActiveView = doc.GetElement(self.plan_id)
+
     def go_to_3d(self):
         """สลับไป 3D view; คืน error text ถ้าล้มเหลว"""
         try:
@@ -1398,6 +1859,94 @@ class Tool(object):
             self.changed()
         self.post(do)
 
+    def queue_from_element(self, mode):
+        """ตั้งระนาบจากความสูงของ element ที่เลือก
+        mode: cut = กลางความสูง, top = หัว (ขอบบน), bot = ฐาน (ขอบล่าง)"""
+        def do(uiapp):
+            from Autodesk.Revit.UI.Selection import ObjectType
+            from Autodesk.Revit.Exceptions import OperationCanceledException
+            els = []
+            for eid in uidoc.Selection.GetElementIds():
+                e = doc.GetElement(eid)
+                if e is not None:
+                    els.append(e)
+            if not els:
+                try:
+                    ref = uidoc.Selection.PickObject(
+                        ObjectType.Element, u"เลือก element ที่ต้องการใช้ความสูงเป็นอ้างอิง (Esc = ยกเลิก)")
+                except OperationCanceledException:
+                    return
+                e = doc.GetElement(ref.ElementId)
+                if e is not None:
+                    els.append(e)
+            zlo = zhi = None
+            for e in els:
+                bb = e.get_BoundingBox(None)
+                if bb is None:
+                    continue
+                t = bb.Transform
+                z1, z2 = t.OfPoint(bb.Min).Z, t.OfPoint(bb.Max).Z
+                lo, hi = min(z1, z2), max(z1, z2)
+                zlo = lo if zlo is None else min(zlo, lo)
+                zhi = hi if zhi is None else max(zhi, hi)
+            if zlo is None:
+                forms.alert(u"element ที่เลือกไม่มีขอบเขตความสูงให้อ่านค่า", title="View Range 3D")
+                return
+            if mode == "cut":
+                z, name, how = (zlo + zhi) / 2.0, u"Cut Plane", u"กลางความสูง"
+            elif mode == "top":
+                z, name, how = zhi, u"Top", u"หัว"
+            else:
+                z, name, how = zlo, u"Bottom", u"ฐาน"
+            base = self.by_val[self.base_val]
+            off = int(round((z - base["elev"]) * MM))
+            self.window.set_plane(mode, "level", self.base_val, off)
+            self.changed()
+            shift = base["elev"] - base["pelev"]
+            msg = u"ตั้ง {} = {:+.3f} ม. ({}ของ element ที่เลือก {} ชิ้น) ยังไม่ได้เขียนลงแปลน".format(
+                name, (z - shift) * 0.3048, how, len(els))
+            old = self.window.ctl("TxtStatus").Text
+            self.window.ctl("TxtStatus").Text = msg + (u"\n" + old if old else u"")
+        self.post(do)
+
+    def queue_sectionbox(self):
+        """ตั้งค่า 4 ระนาบตาม Section Box ของ 3D view ที่เลือก:
+        Top/Cut = ขอบบนของกล่อง, Bottom/Depth = ขอบล่างของกล่อง
+        (ปรับค่าใน UI ให้ดูพรีวิวก่อน ยังไม่เขียนลงแปลนจนกว่าจะกด 'ใช้ค่ากับแปลน')"""
+        def do(uiapp):
+            v3 = doc.GetElement(self.view3d.Id) if self.view3d is not None else None
+            if v3 is None or (not isinstance(v3, View3D)) or (not v3.IsSectionBoxActive):
+                forms.alert(u"3D view ที่เลือกยังไม่ได้เปิด Section Box\n"
+                            u"เปิด Section Box ใน 3D view นั้นก่อน (Properties > Section Box)",
+                            title="View Range 3D")
+                return
+            sb = v3.GetSectionBox()
+            t = sb.Transform
+            zs = []
+            for x in (sb.Min.X, sb.Max.X):
+                for y in (sb.Min.Y, sb.Max.Y):
+                    for z in (sb.Min.Z, sb.Max.Z):
+                        zs.append(t.OfPoint(XYZ(x, y, z)).Z)
+            z_top, z_bot = max(zs), min(zs)
+            base = self.by_val[self.base_val]
+            off_top = int(round((z_top - base["elev"]) * MM))
+            off_bot = int(round((z_bot - base["elev"]) * MM))
+            rng = {
+                "top": ("level", self.base_val, off_top),
+                "cut": ("level", self.base_val, off_top),
+                "bot": ("level", self.base_val, off_bot),
+                "depth": ("level", self.base_val, off_bot),
+            }
+            self.window.load(self.levels, self.base_val, rng)
+            self.changed()
+            shift = base["elev"] - base["pelev"]
+            msg = (u"ตั้งตาม Section Box: ขอบบน {:+.3f} ม. / ขอบล่าง {:+.3f} ม. "
+                   u"(ยังไม่ได้เขียนลงแปลน กด \"ใช้ค่ากับแปลน\")").format(
+                       (z_top - shift) * 0.3048, (z_bot - shift) * 0.3048)
+            old = self.window.ctl("TxtStatus").Text
+            self.window.ctl("TxtStatus").Text = msg + (u"\n" + old if old else u"")
+        self.post(do)
+
     def queue_fit(self):
         zs = self.compute_planes()
 
@@ -1420,9 +1969,9 @@ class Tool(object):
             self.unregister()
             if delete_view:
                 try:
-                    uidoc.ActiveView = doc.GetElement(self.plan_id)
+                    self.go_back(uiapp)
                 except Exception:
-                    pass
+                    log("go_back error:\n" + traceback.format_exc())
                 if self.is_temp and self.view3d is not None:
                     t = Transaction(doc, "NRK View Range 3D: cleanup")
                     t.Start()
@@ -1460,6 +2009,14 @@ def main():
             st.tool = None
 
     plan = uidoc.ActiveView
+    if not isinstance(plan, ViewPlan):
+        # view ที่ activate อยู่บนชีท: ActiveView อาจเป็นชีท ต้องใช้ ActiveGraphicalView
+        try:
+            g = uidoc.ActiveGraphicalView
+            if isinstance(g, ViewPlan):
+                plan = g
+        except Exception:
+            pass
     if (not isinstance(plan, ViewPlan)) or plan.IsTemplate or plan.ViewType not in (
             ViewType.FloorPlan, ViewType.CeilingPlan, ViewType.EngineeringPlan):
         forms.alert(u"กรุณาเปิดแปลน (Floor / Ceiling / Structural Plan) ก่อนกดปุ่ม",
@@ -1473,10 +2030,11 @@ def main():
     settings = load_settings()
     views = collect_3d_views()
     last = find_last_view(views, settings)
-    skip_ok = bool(settings.get("skip_dialog")) and (
-        last is not None or settings.get("last_mode") == "new")
-    if skip_ok:
-        choice = last if last is not None else "new"
+    skip_ok = bool(settings.get("skip_dialog")) and last is not None
+    if not views:
+        choice = "new"      # โมเดลไม่มี 3D view ให้เลือกเลย -> สร้างชั่วคราวให้อัตโนมัติ
+    elif skip_ok:
+        choice = last
     else:
         choice, skip = pick_view(views, settings)
         if choice is None:
@@ -1485,18 +2043,48 @@ def main():
 
     tool = Tool(plan)
     tool.settings = settings
+    try:
+        cs = settings.get("colors")
+        if isinstance(cs, dict):
+            for k in KEYS:
+                v = cs.get(k)
+                if v and len(v) == 3:
+                    tool.colors[k] = (int(v[0]), int(v[1]), int(v[2]))
+    except Exception:
+        log("load colors error:\n" + traceback.format_exc())
+    tool.detect_origin()
     tool.setup_3d(choice)
     zs0 = tool.initial_zs()
-    tool.server.set_data(tool.rect, [(zs0[k], COLORS[k]) for k in KEYS])
+    tool.server.set_data(tool.rect, [(zs0[k], tool.colors[k]) for k in KEYS])
     tool.register()
 
     win = VRWindow(tool)
     tool.window = win
     rng = read_plan_range(plan, tool.levels)
     win.load(tool.levels, tool.base_val, rng)
-    win.ctl("TxtPlan").Text = u"แปลน: {}   |   Level: {}".format(plan.Name, plan.GenLevel.Name)
+    win.ctl("TxtPlan").Text = plan.Name
+    win.ctl("TxtPlan").ToolTip = plan.Name
+    win.ctl("TxtLevel").Text = u"Level: {}".format(plan.GenLevel.Name)
     win.ctl("TxtWarn").Text = tool.blocker or u""
     win.ctl("TxtView3D").Text = tool.label_view()
+    win.load_return(tool.return_options, tool.return_index)
+
+    # --- สไตล์ระนาบ: สี / ความหนาขอบ / โซน (จำค่าไว้ใน settings) ---
+    tool._loading_ui = True
+    win.refresh_swatches(tool.colors)
+    cmbp = win.ctl("CmbPalette")
+    for _name, _label in PALETTE_NAMES:
+        cmbp.Items.Add(_label)
+    _names = [n for n, _l in PALETTE_NAMES]
+    _pal = settings.get("palette", "default")
+    cmbp.SelectedIndex = _names.index(_pal) if _pal in _names else 0
+    try:
+        win.ctl("SldBorder").Value = max(20, min(600, int(settings.get("border_mm", 150))))
+    except Exception:
+        pass
+    win.ctl("ChkZones").IsChecked = bool(settings.get("show_zones", True))
+    tool._loading_ui = False
+    tool.on_style_change()
     try:
         pct = int(settings.get("alpha_pct", 85))
     except Exception:
@@ -1595,11 +2183,35 @@ def main():
             except Exception:
                 pass
     timer.Tick += tick
-    timer.Start()
+
+    # timer + การเก็บข้อมูลวินิจฉัยทำงานเฉพาะตอนเปิดแถบ "วินิจฉัย"
+    def on_diag_open(s, e):
+        tool.server.diag_on = True
+        timer.Start()
+        tick(None, None)
+
+    def on_diag_close(s, e):
+        tool.server.diag_on = False
+        timer.Stop()
+    win.ctl("ExpDiag").Expanded += on_diag_open
+    win.ctl("ExpDiag").Collapsed += on_diag_close
     win._timer = timer
     win.Closed += lambda s, e: timer.Stop()
+
+    # ขนาด/ตำแหน่งหน้าต่าง: ไม่สูงเกินจอ (เลื่อนดูได้) และจำตำแหน่งครั้งก่อน
+    try:
+        from System.Windows import SystemParameters
+        win.MaxHeight = min(SystemParameters.WorkArea.Height - 20, 760)
+        win.ctl("ExpDisplay").IsExpanded = bool(settings.get("exp_display", False))
+        L = float(settings.get("win_left", 60))
+        T = float(settings.get("win_top", 90))
+        vl, vt = SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop
+        vw, vh = SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight
+        if vl - 20 <= L <= vl + vw - 120 and vt <= T <= vt + vh - 80:
+            win.Left, win.Top = L, T
+    except Exception:
+        log("window placement error:\n" + traceback.format_exc())
     win.Show()
-    tick(None, None)               # อัปเดตข้อความทันที ไม่ต้องรอ 1 วินาทีแรก
     tool.post(lambda uiapp: tool.reactivate())
 
 

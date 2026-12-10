@@ -1,11 +1,15 @@
 #! python2
 # -*- coding: utf-8 -*-
-__title__ = "Auto Dimension\nby Select"
+__title__ = "Auto Dimension\nby Pick"
 __author__ = "nrk"
-__doc__ = """เลือก Grid หรือ Detail Line อย่างน้อย 2 ชิ้นก่อนกดปุ่มนี้
+__doc__ = """กดปุ่มนี้ก่อน แล้วค่อยคลิกเลือก Grid หรือ Detail Line (อย่างน้อย 2 ชิ้น)
+เมื่อเลือกครบให้กด Finish ที่แถบด้านบน (หรือกด Enter)
 
-จากนั้นคลิกเลือกตำแหน่งที่ต้องการวางเส้นบอกขนาด (Dimension) บนหน้าจอ
-ทิศทางของเส้นจะคำนวณให้อัตโนมัติจากวัตถุที่เลือก"""
+จากนั้นคลิกเลือกตำแหน่งที่ต้องการวางเส้นบอกขนาด (Dimension)
+ทิศทางของเส้นจะคำนวณให้อัตโนมัติจากวัตถุที่เลือก
+
+ระหว่างเลือกจะคลิกติดเฉพาะ Grid และ Detail Line เท่านั้น
+Element อื่นจะถูกกรองทิ้งอัตโนมัติ กด Esc เพื่อยกเลิก"""
 
 import time
 from Autodesk.Revit.DB import (
@@ -18,8 +22,16 @@ from Autodesk.Revit.DB import (
     Plane,
     XYZ,
 )
-from Autodesk.Revit.UI.Selection import ObjectSnapTypes
+from Autodesk.Revit.UI.Selection import (
+    ObjectSnapTypes,
+    ObjectType,
+    ISelectionFilter,
+)
+from Autodesk.Revit.Exceptions import OperationCanceledException
 from pyrevit import revit, forms
+
+# ตั้งเป็น True ถ้าอยากให้แสดงสรุปเวลาแต่ละขั้นตอนตอนจบ (ไว้ debug)
+SHOW_TIMING = False
 
 t_start = time.time()
 
@@ -27,45 +39,64 @@ doc = revit.doc
 uidoc = revit.uidoc
 view = doc.ActiveView
 
-# 1. ตรวจสอบว่ามีการเลือกวัตถุมาก่อนหรือยัง
-selection_ids = uidoc.Selection.GetElementIds()
 
-if not selection_ids:
-    forms.alert(
-        "กรุณาเลือก Grid หรือ Detail Line อย่างน้อย 2 ชิ้นก่อนกดปุ่มนี้",
-        title="Auto Dimension",
-        exitscript=True,
+# ---------------------------------------------------------------------------
+# Selection filter: ให้คลิกติดเฉพาะ Grid / Detail Line (เส้นตรง) เท่านั้น
+# ---------------------------------------------------------------------------
+class GridAndDetailLineFilter(ISelectionFilter):
+    def AllowElement(self, element):
+        if isinstance(element, Grid):
+            return isinstance(element.Curve, Line)
+        if isinstance(element, DetailCurve):
+            return isinstance(element.GeometryCurve, Line)
+        return False
+
+    def AllowReference(self, reference, position):
+        return False
+
+
+# 1. ให้ผู้ใช้เลือก Grid / Detail Line หลังจากกดคำสั่งแล้ว
+t_select_start = time.time()
+try:
+    picked_refs = uidoc.Selection.PickObjects(
+        ObjectType.Element,
+        GridAndDetailLineFilter(),
+        "เลือก Grid หรือ Detail Line อย่างน้อย 2 ชิ้น แล้วกด Finish",
     )
+except OperationCanceledException:
+    # ผู้ใช้กด Esc -> ออกเงียบๆ
+    picked_refs = None
+t_select_end = time.time()
+
+if not picked_refs:
+    import sys
+    sys.exit()
 
 # 2. เก็บ Reference และหาทิศทางของวัตถุที่เลือก (ใช้กำหนดแนวเส้น Dimension)
-t_loop_start = time.time()
 ref_array = ReferenceArray()
 direction_vector = None
 
-for eid in selection_ids:
-    element = doc.GetElement(eid)
+for r in picked_refs:
+    element = doc.GetElement(r)
 
     if isinstance(element, Grid):
         ref_array.Append(Reference(element))
-        grid_curve = element.Curve
-        if grid_curve and direction_vector is None:
-            p0 = grid_curve.GetEndPoint(0)
-            p1 = grid_curve.GetEndPoint(1)
-            direction_vector = p1.Subtract(p0).Normalize()
-
+        curve = element.Curve
     elif isinstance(element, DetailCurve):
         ref_array.Append(Reference(element))
         curve = element.GeometryCurve
-        if direction_vector is None:
-            p0 = curve.GetEndPoint(0)
-            p1 = curve.GetEndPoint(1)
-            direction_vector = p1.Subtract(p0).Normalize()
-t_loop_end = time.time()
+    else:
+        continue
+
+    if curve is not None and direction_vector is None:
+        p0 = curve.GetEndPoint(0)
+        p1 = curve.GetEndPoint(1)
+        direction_vector = p1.Subtract(p0).Normalize()
 
 if ref_array.Size < 2:
     forms.alert(
-        "ไม่พบ Grid หรือ Detail Line ที่เลือกอย่างน้อย 2 ชิ้น\n"
-        "กรุณาเลือกวัตถุที่รองรับแล้วลองใหม่อีกครั้ง",
+        "ต้องเลือก Grid หรือ Detail Line อย่างน้อย 2 ชิ้น\n"
+        "กรุณากดคำสั่งแล้วเลือกใหม่อีกครั้ง",
         title="Auto Dimension",
         exitscript=True,
     )
@@ -81,13 +112,11 @@ t_wp_start = time.time()
 if needs_sketch_plane:
     try:
         with revit.Transaction("Set temporary work plane for view"):
-            # หา origin ของวิว ถ้าวิวไม่มี property นี้ (เช่น Floor Plan) ให้ใช้ (0,0,0) แทน
             try:
                 plane_origin = view.Origin
             except Exception:
                 plane_origin = XYZ.Zero
 
-            # ใช้ทิศทางการมองของวิวเป็นแนวตั้งฉากของ Work Plane
             plane = Plane.CreateByNormalAndOrigin(view.ViewDirection, plane_origin)
             temp_sketch_plane = SketchPlane.Create(doc, plane)
             view.SketchPlane = temp_sketch_plane
@@ -99,40 +128,36 @@ if needs_sketch_plane:
         )
 t_wp_end = time.time()
 
-# 4. ให้ผู้ใช้คลิกเลือกตำแหน่งที่จะวางเส้น Dimension เอง
+# 4. ให้ผู้ใช้คลิกเลือกตำแหน่งที่จะวางเส้น Dimension
 t_before_pick = time.time()
+pick_point = None
 try:
-    # หมายเหตุ: ใช้ getattr เพราะ "None" เป็นคำสงวนของ Python
-    # เขียนแบบ ObjectSnapTypes.None ตรงๆ จะ syntax error
+    # ใช้ getattr เพราะ "None" เป็นคำสงวนของ Python
     no_snap = getattr(ObjectSnapTypes, "None")
     pick_point = uidoc.Selection.PickPoint(
         no_snap, "คลิกเลือกตำแหน่งที่จะวางเส้นบอกขนาด"
     )
+except OperationCanceledException:
+    # ผู้ใช้กด Esc ตอนเลือกจุด -> ออกเงียบๆ
+    pick_point = None
 except Exception as ex:
-    # แสดง error จริงออกมา แทนที่จะสรุปเหมารวมว่าเป็นการยกเลิก
-    # (ถ้าเป็นการกด Esc จริงๆ ข้อความ error มักจะมีคำว่า "cancel" อยู่ในนั้น)
     forms.alert(
         "ไม่สามารถเลือกตำแหน่งได้\n\nรายละเอียด error:\n{}".format(ex),
         title="Auto Dimension - Debug",
         exitscript=True,
     )
-    pick_point = None
 t_after_pick = time.time()
 
 # 5. สร้าง Dimension ตามตำแหน่งที่เลือก
-t_dim_start = time.time()
 if pick_point:
-    with revit.Transaction("Auto Dimension on Select"):
+    t_dim_start = time.time()
+    with revit.Transaction("Auto Dimension on Pick"):
         if direction_vector is None:
-            # ถ้าหาทิศทางของวัตถุไม่ได้ ให้ใช้ทิศทางของหน้าจอแทน
             dim_direction = view.RightDirection
         else:
-            # หาเวกเตอร์ที่ตั้งฉากกับวัตถุ (Cross Product กับ View Direction)
+            # เวกเตอร์ตั้งฉากกับวัตถุ (Cross Product กับ View Direction)
             cross = direction_vector.CrossProduct(view.ViewDirection)
-            # ถ้าทิศทางของวัตถุขนาน (หรือเกือบขนาน) กับ View Direction พอดี
-            # Cross Product จะเข้าใกล้ศูนย์ -> Normalize ได้ค่าที่ไม่มีความหมาย
-            # (ผ่าน .Normalize() ไปได้เพราะ Revit เช็ค zero-length ด้วย tolerance
-            # ที่ละเอียดกว่า ShortCurveTolerance มาก) ให้ fallback ไปใช้ RightDirection แทน
+            # ถ้าวัตถุขนานกับ View Direction -> cross ใกล้ศูนย์ ให้ fallback
             if cross.GetLength() < 1e-6:
                 dim_direction = view.RightDirection
             else:
@@ -140,8 +165,6 @@ if pick_point:
 
         line_end_point = pick_point.Add(dim_direction.Multiply(0.5))
 
-        # กันไว้อีกชั้น เผื่อกรณีอื่นที่ทำให้จุดสองจุดใกล้กันเกินไป
-        # จะได้เห็นค่าจริงแทนที่จะเจอ Revit exception เฉยๆ
         if pick_point.DistanceTo(line_end_point) < 0.01:
             forms.alert(
                 "ไม่สามารถคำนวณทิศทางเส้น Dimension ได้ (จุดสองจุดใกล้กันเกินไป)\n\n"
@@ -151,28 +174,25 @@ if pick_point:
             )
 
         line = Line.CreateBound(pick_point, line_end_point)
-
         doc.Create.NewDimension(view, line, ref_array)
     t_dim_end = time.time()
 
-    # สรุปเวลาที่ใช้ในแต่ละขั้นตอน (หน่วยวินาที) เพื่อหาว่าจุดไหนช้าจริงๆ
-    # หมายเหตุ: "รอคลิกจุด" นับเวลาที่ผู้ใช้ใช้เลือกตำแหน่งเองด้วย ไม่ใช่เวลาประมวลผลล้วนๆ
-    timing_report = (
-        "สรุปเวลาแต่ละขั้นตอน (วินาที):\n"
-        "- อ่านค่าที่เลือกไว้: {:.2f}\n"
-        "- ตั้ง Work Plane: {:.2f}\n"
-        "- รอคลิกจุด (รวมเวลาที่ผู้ใช้เล็ง): {:.2f}\n"
-        "- สร้าง Dimension จริง: {:.2f}\n"
-        "- รวมทั้งหมดตั้งแต่กดปุ่ม: {:.2f}"
-    ).format(
-        t_loop_end - t_loop_start,
-        t_wp_end - t_wp_start,
-        t_after_pick - t_before_pick,
-        t_dim_end - t_dim_start,
-        t_dim_end - t_start,
-    )
-
-    forms.alert(
-        "สร้าง Dimension ตามตำแหน่งที่คุณเลือกเรียบร้อยแล้วครับ!\n\n" + timing_report,
-        title="Auto Dimension",
-    )
+    if SHOW_TIMING:
+        timing_report = (
+            "สรุปเวลาแต่ละขั้นตอน (วินาที):\n"
+            "- รอเลือก Grid/Detail Line (รวมเวลาที่ผู้ใช้เลือก): {:.2f}\n"
+            "- ตั้ง Work Plane: {:.2f}\n"
+            "- รอคลิกจุด (รวมเวลาที่ผู้ใช้เล็ง): {:.2f}\n"
+            "- สร้าง Dimension จริง: {:.2f}\n"
+            "- รวมทั้งหมดตั้งแต่กดปุ่ม: {:.2f}"
+        ).format(
+            t_select_end - t_select_start,
+            t_wp_end - t_wp_start,
+            t_after_pick - t_before_pick,
+            t_dim_end - t_dim_start,
+            t_dim_end - t_start,
+        )
+        forms.alert(
+            "สร้าง Dimension เรียบร้อยแล้วครับ!\n\n" + timing_report,
+            title="Auto Dimension",
+        )
