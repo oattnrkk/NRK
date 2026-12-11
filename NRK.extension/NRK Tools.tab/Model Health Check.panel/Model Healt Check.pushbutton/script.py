@@ -68,6 +68,11 @@ _guard, _snapshot = _make_guard()
 MAX_ROWS = 5000
 FT_TO_MM = 304.8
 
+# In-Place Families check: the standard Google XML accepts an in-place family whose name has g-XXX.
+# False = strict: every in-place family is reported as an issue (a g-XXX name is only noted).
+# True  = same as the XML: g-XXX in-place families are listed but do not make the check fail.
+INPLACE_GXXX_ACCEPTED = False
+
 SETTINGS = {}      # last-used settings, loaded from / saved to a json file (see load_settings)
 SETTINGS_FILE = os.path.join(os.environ.get('APPDATA', ''), 'pyRevit', 'NRK_ModelHealthCheck_settings.json')
 
@@ -591,12 +596,45 @@ def describe(ctx, el):
     return text, ' | '.join(extra)
 
 
+SYSTEM_KEEP_CATEGORIES = ('Structural Framing',)     # never skipped, even if they look like a system family
+
+
+def _is_system_family(el):
+    """True only when it is certain: the element's TYPE is not a family symbol (Wall/Floor/Duct/Pipe types ...).
+    Any family instance, and anything we are unsure about, is treated as a normal family."""
+    try:
+        if isinstance(el, DB.FamilyInstance):
+            return False
+        tid = el.GetTypeId()
+        if not is_valid_id(tid):
+            return False
+        t = doc.GetElement(tid)
+        if t is None:
+            return False
+        return not isinstance(t, DB.FamilySymbol)
+    except Exception:
+        return False
+
+
 def _not_system_family(ctx, el):
-    """System families (walls, floors, ducts...) have no family file, so their family name cannot be
-    renamed. They are left out of the naming check unless the option is switched off."""
+    """System families (walls, floors, ducts...) cannot have their family renamed, so they are left out of the
+    naming check unless the option is switched off. What was left out is counted and shown in the result."""
     if not SETTINGS.get('skip_system_families', True):
         return True
-    return family_of(el) is not None
+    if not _is_system_family(el):
+        return True
+    try:
+        cat = el.Category.Name if el.Category is not None else '(no category)'
+    except Exception:
+        cat = '(no category)'
+    if cat in SETTINGS.get('system_keep_categories', SYSTEM_KEEP_CATEGORIES):
+        return True
+    if ctx is not None:
+        d = getattr(ctx, 'skip_counts', None)
+        if d is None:
+            d = ctx.skip_counts = {}
+        d[cat] = d.get(cat, 0) + 1
+    return False
 
 
 POST_FILTERS = {'Family Naming Convention': _not_system_family}
@@ -667,8 +705,12 @@ def _run_custom_core(ctx, chk):
 
 def run_custom(ctx, chk):
     ctx.last_groups = None
+    ctx.skip_counts = {}
     res = _run_custom_core(ctx, chk)
     res.groups = ctx.last_groups
+    if ctx.skip_counts:
+        res.message += '   [left out as system families: %s]' % ', '.join(
+            '%s x%d' % (k, v) for k, v in sorted(ctx.skip_counts.items(), key=lambda kv: -kv[1]))
     return res
 
 
@@ -1090,7 +1132,125 @@ def chk_imported_dwg(ctx, chk):
     return Result('PASS', 'No imported CAD files')
 
 
-OVERRIDES = {'Imported DWG file': chk_imported_dwg}
+def chk_inplace_families(ctx, chk):
+    """Find in-place families two ways and merge the results:
+    1) every Family element flagged IsInPlace (also finds an in-place family with no instance placed);
+    2) the family of every FamilyInstance (finds any the first pass missed, and gives the instances).
+    The XML accepts in-place families whose name has g-XXX: they do not make the check fail, but they are
+    still listed (marked 'Accepted') so they can be selected / zoomed to in Revit.
+    The message always says how many families / instances were scanned."""
+    pat = re.compile('g-[A-Z]{3}')
+    errors = [0]
+    fams = {}                    # family id -> Family
+    inst_of = {}                 # family id -> [FamilyInstance]
+    n_fam_all = 0
+    for f in DB.FilteredElementCollector(doc).OfClass(clr_type(DB.Family)).ToElements():
+        n_fam_all += 1
+        try:
+            if f.IsInPlace:
+                fams[eid_val(f.Id)] = f
+        except Exception:
+            errors[0] += 1
+    allinst = list(DB.FilteredElementCollector(doc).OfClass(clr_type(DB.FamilyInstance)).ToElements())
+    total = max(len(allinst), 1)
+    for k, el in enumerate(allinst):
+        if k % 2000 == 0:
+            if ctx.cancelled():
+                return Result('SKIP', 'Stopped before finishing')
+            ctx.progress('In-place families: instance %d / %d' % (k, len(allinst)), float(k) / total)
+        try:
+            f = el.Symbol.Family
+            if f is not None and f.IsInPlace:
+                key = eid_val(f.Id)
+                if key not in fams:
+                    fams[key] = f
+                inst_of.setdefault(key, []).append(el)
+        except Exception:
+            errors[0] += 1
+    scan = 'scanned %d families, %d family instances' % (n_fam_all, len(allinst))
+    if errors[0]:
+        scan += ', %d read error(s)' % errors[0]
+    items = []                   # real findings
+    groups = []
+    acc_items = []               # accepted (g-XXX name): listed, never failing
+    acc_groups = []
+    n_fam = 0
+    n_acc = 0
+    n_orphan = 0
+    acc_names = []
+    for key, f in sorted(fams.items(), key=lambda kv: safe_name(kv[1])):
+        fname = safe_name(f)
+        has_g = pat.search(fname) is not None
+        accepted = has_g and INPLACE_GXXX_ACCEPTED
+        if accepted:
+            n_acc += 1
+            if len(acc_names) < 5:
+                acc_names.append(fname)
+        else:
+            n_fam += 1
+        try:
+            cat = f.FamilyCategory.Name
+        except Exception:
+            cat = ''
+        tgt_items = acc_items if accepted else items
+        tgt_groups = acc_groups if accepted else groups
+        if accepted:
+            tag = 'Accepted: name has g-XXX'
+        elif has_g:
+            tag = 'Name has g-XXX (the standard XML would accept it)'
+        else:
+            tag = ''
+        insts = inst_of.get(key, [])
+        if not insts:
+            if not accepted:
+                n_orphan += 1
+            row = ('%s | %s' % (cat, fname), f.Id,
+                   (tag + ' | ' if tag else '') + 'In-place family with no instance placed')
+            tgt_items.append(row)
+            tgt_groups.append((row[0], [f.Id], row[2]))
+            continue
+        ids = []
+        for el in insts:
+            text, extra = describe(ctx, el)
+            if tag:
+                extra = tag + (' | ' + extra if extra else '')
+            try:
+                do = el.DesignOption
+                if do is not None:
+                    extra = (extra + ' | ' if extra else '') + 'Design option: ' + do.Name
+            except Exception:
+                pass
+            tgt_items.append((text, el.Id, extra))
+            ids.append(el.Id)
+        tgt_groups.append(('%s | %s' % (cat, fname), ids,
+                           (tag + ' | ' if tag else '') + '%d instance(s)' % len(ids)))
+    items.sort(key=lambda x: x[0])
+    acc_items.sort(key=lambda x: x[0])
+    groups.sort(key=lambda x: x[0])
+    acc_groups.sort(key=lambda x: x[0])
+    acc_txt = ''
+    if n_acc:
+        acc_txt = '%d accepted because the name has g-XXX (%s%s)' % (
+            n_acc, ', '.join(acc_names), ', ...' if n_acc > len(acc_names) else '')
+    all_items = items + acc_items
+    all_groups = groups + acc_groups
+    if items:
+        msg = '%d in-place family(ies), %d instance(s) listed' % (n_fam, len(items) - n_orphan)
+        if n_orphan:
+            msg += '; %d have no instance' % n_orphan
+        if acc_txt:
+            msg += '; ' + acc_txt
+        res = Result(flag_status(chk), msg + '  [%s]' % scan, all_items)
+    elif acc_items:
+        res = Result('PASS', 'No in-place family to fix; ' + acc_txt + '  [%s]' % scan, all_items)
+    else:
+        return Result('PASS', 'No in-place families  [%s]' % scan)
+    if len(all_groups) < len(all_items):
+        res.groups = all_groups
+    return res
+
+
+OVERRIDES = {'Imported DWG file': chk_imported_dwg, 'In-Place Families': chk_inplace_families}
 
 
 def run_check(ctx, chk):
@@ -2227,77 +2387,85 @@ class HealthForm(WF.Form):
     def build_top(self):
         self.top = WF.Panel()
         self.top.Dock = WF.DockStyle.Top
-        self.top.Height = 96
-        self.top.Padding = WF.Padding(8, 6, 8, 4)
+        self.top.Height = 98
 
+        # --- row at the bottom: label | path box | Browse | Reload  (docked, so it follows the window width)
+        row = WF.Panel()
+        row.Dock = WF.DockStyle.Bottom
+        row.Height = 36
+        row.Padding = WF.Padding(8, 6, 8, 4)
+        self.txt_xml = WF.TextBox()
+        self.txt_xml.Dock = WF.DockStyle.Fill
+        self.txt_xml.AllowDrop = True
+        self.txt_xml.KeyDown += self.on_xml_key
+        self.txt_xml.DragEnter += self.on_drag_enter
+        self.txt_xml.DragDrop += self.on_drag_drop
+        row.Controls.Add(self.txt_xml)
+        b_browse = WF.Button()
+        b_browse.Text = 'Browse...'
+        b_browse.Dock = WF.DockStyle.Right
+        b_browse.Width = 90
+        b_browse.Click += self.on_browse
+        row.Controls.Add(b_browse)
+        b_reload = WF.Button()
+        b_reload.Text = 'Reload'
+        b_reload.Dock = WF.DockStyle.Right
+        b_reload.Width = 70
+        b_reload.Click += lambda s_, e_: self.load_checks()
+        row.Controls.Add(b_reload)
+        lx = WF.Label()
+        lx.Text = 'Check set XML:'
+        lx.Dock = WF.DockStyle.Left
+        lx.Width = 98
+        lx.TextAlign = SD.ContentAlignment.MiddleLeft
+        row.Controls.Add(lx)
+
+        # --- the big score on the right
+        self.lbl_score = WF.Label()          # like Model Checker's "45%"
+        self.lbl_score.Dock = WF.DockStyle.Right
+        self.lbl_score.Width = 210
+        self.lbl_score.TextAlign = SD.ContentAlignment.MiddleRight
+        self.lbl_score.Font = SD.Font('Segoe UI', 28.0, SD.FontStyle.Bold)
+        self.lbl_score.ForeColor = SD.Color.Gray
+        self.lbl_score.Text = '--'
+
+        # --- model name and score summary on the left
+        info = WF.Panel()
+        info.Dock = WF.DockStyle.Fill
         l1 = WF.Label()
         l1.Text = 'Model:'
         l1.Left = 8
         l1.Top = 9
         l1.AutoSize = True
-        self.top.Controls.Add(l1)
+        info.Controls.Add(l1)
         self.lbl_model = WF.Label()
-        self.lbl_model.Left = 90
+        self.lbl_model.Left = 98
         self.lbl_model.Top = 8
         self.lbl_model.AutoSize = True
         self.lbl_model.Font = SD.Font('Segoe UI', 10.0, SD.FontStyle.Bold)
         self.lbl_model.Text = '-'
-        self.top.Controls.Add(self.lbl_model)
-
+        info.Controls.Add(self.lbl_model)
         l3 = WF.Label()
         l3.Text = 'Score:'
         l3.Left = 8
         l3.Top = 36
         l3.AutoSize = True
-        self.top.Controls.Add(l3)
+        info.Controls.Add(l3)
         self.lbl_score_sum = WF.Label()
-        self.lbl_score_sum.Left = 90
+        self.lbl_score_sum.Left = 98
         self.lbl_score_sum.Top = 36
         self.lbl_score_sum.AutoSize = True
         self.lbl_score_sum.Text = 'Run the checks to get the score'
-        self.top.Controls.Add(self.lbl_score_sum)
+        info.Controls.Add(self.lbl_score_sum)
 
-        self.lbl_score = WF.Label()          # the big number, like Model Checker's "45%"
-        self.lbl_score.Left = 1080
-        self.lbl_score.Top = 2
-        self.lbl_score.Width = 190
-        self.lbl_score.Height = 54
-        self.lbl_score.TextAlign = SD.ContentAlignment.MiddleRight
-        self.lbl_score.Font = SD.Font('Segoe UI', 28.0, SD.FontStyle.Bold)
-        self.lbl_score.Anchor = WF.AnchorStyles.Top | WF.AnchorStyles.Right
-        self.lbl_score.ForeColor = SD.Color.Gray
-        self.lbl_score.Text = '--'
+        # docking order: Fill first, then the edges (the last added is docked first)
+        self.top.Controls.Add(info)
         self.top.Controls.Add(self.lbl_score)
+        self.top.Controls.Add(row)
 
-        l2 = WF.Label()
-        l2.Text = 'Check set XML:'
-        l2.Left = 8
-        l2.Top = 68
-        l2.AutoSize = True
-        self.top.Controls.Add(l2)
-        self.txt_xml = WF.TextBox()
-        self.txt_xml.Left = 90
-        self.txt_xml.Top = 65
-        self.txt_xml.Width = 960
-        self.txt_xml.ReadOnly = True
-        self.txt_xml.Anchor = WF.AnchorStyles.Top | WF.AnchorStyles.Left | WF.AnchorStyles.Right
-        self.top.Controls.Add(self.txt_xml)
-        b = WF.Button()
-        b.Text = 'Browse...'
-        b.Left = 1060
-        b.Top = 63
-        b.Width = 80
-        b.Anchor = WF.AnchorStyles.Top | WF.AnchorStyles.Right
-        b.Click += self.on_browse
-        self.top.Controls.Add(b)
-        b2 = WF.Button()
-        b2.Text = 'Reload'
-        b2.Left = 1146
-        b2.Top = 63
-        b2.Width = 70
-        b2.Anchor = WF.AnchorStyles.Top | WF.AnchorStyles.Right
-        b2.Click += lambda s, e: self.load_checks()
-        self.top.Controls.Add(b2)
+        self.AllowDrop = True
+        self.DragEnter += self.on_drag_enter
+        self.DragDrop += self.on_drag_drop
 
     def build_main(self):
         self.split = WF.SplitContainer()
@@ -2556,9 +2724,42 @@ class HealthForm(WF.Form):
             e.Handled = True
 
     # ------------------------------------------------------------ loading
+    def on_xml_key(self, s, e):
+        if e.KeyCode == WF.Keys.Enter:
+            e.Handled = True
+            e.SuppressKeyPress = True
+            self.load_checks()
+
+    def on_drag_enter(self, s, e):
+        try:
+            if e.Data.GetDataPresent(WF.DataFormats.FileDrop):
+                e.Effect = WF.DragDropEffects.Copy
+        except Exception:
+            pass
+
+    def on_drag_drop(self, s, e):
+        """Drop an .xml file anywhere on the window to use it as the check set."""
+        try:
+            for f in e.Data.GetData(WF.DataFormats.FileDrop):
+                if str(f).lower().endswith('.xml'):
+                    self.txt_xml.Text = str(f)
+                    self.load_checks()
+                    return
+            self.lbl_sum.Text = 'Drop an .xml check set file'
+        except Exception:
+            pass
+
     def on_browse(self, s, e):
         dlg = WF.OpenFileDialog()
         dlg.Filter = 'Check set XML (*.xml)|*.xml'
+        dlg.Title = 'Choose the check set XML'
+        try:
+            cur = self.txt_xml.Text.strip()
+            if cur and os.path.isdir(os.path.dirname(cur)):
+                dlg.InitialDirectory = os.path.dirname(cur)
+                dlg.FileName = os.path.basename(cur)
+        except Exception:
+            pass
         if dlg.ShowDialog() == WF.DialogResult.OK:
             self.txt_xml.Text = dlg.FileName
             self.load_checks()
