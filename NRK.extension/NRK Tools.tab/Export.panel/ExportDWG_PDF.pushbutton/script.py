@@ -7,6 +7,7 @@ __author__ = "Oat"
 import clr
 import os
 import json
+import datetime
 import System
 
 clr.AddReference('System.Windows.Forms')
@@ -160,6 +161,63 @@ try:
 except:
     pass
 
+# ---------- ประวัติชุดชีทที่ export ล่าสุด (เก็บอัตโนมัติ ไม่ต้องกด Save ไม่แตะโมเดล) ----------
+MAX_RECENT = 10
+RECENT_PATH = os.path.join(CONFIG_DIR, 'recent_selections_{0}.json'.format(_doc_key or "untitled"))
+
+uid_to_index = {}
+num_to_index = {}
+for i, s in enumerate(all_sheets):
+    try:
+        uid_to_index[s.UniqueId] = i
+    except:
+        pass
+    num_to_index[s.SheetNumber] = i
+
+def load_recent_selections():
+    try:
+        if os.path.exists(RECENT_PATH):
+            with open(RECENT_PATH, 'r') as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data[:MAX_RECENT]
+    except:
+        pass
+    return []
+
+def write_recent_selections(data):
+    try:
+        if not os.path.exists(CONFIG_DIR):
+            os.makedirs(CONFIG_DIR)
+        with open(RECENT_PATH, 'w') as f:
+            json.dump(data, f, indent=1)
+    except:
+        pass
+
+recent_entries = load_recent_selections()  # ใหม่สุดอยู่หน้า
+
+RECENT_PLACEHOLDER = "(Recent - ชุดที่ export ล่าสุด)"
+
+def recent_label(entry):
+    nums = [str(x.get("num", "?")) for x in entry.get("sheets", [])]
+    shown = ", ".join(nums[:2]) + (" ..." if len(nums) > 2 else "")
+    return "{0}  |  {1} sheets  |  {2}".format(entry.get("time", ""), len(nums), shown)
+
+def build_recent_options():
+    return [RECENT_PLACEHOLDER] + [recent_label(e) for e in recent_entries]
+
+def add_recent_selection(indices):
+    # เรียกตอนกด Export: จำชุดชีทที่ export จริง ชุดซ้ำกันจะถูกยกขึ้นบนสุดแทนการเพิ่มซ้ำ เก็บแค่ MAX_RECENT ชุด
+    key = set(all_sheets[i].UniqueId for i in indices)
+    entry = {
+        "time": datetime.datetime.now().strftime("%d/%m %H:%M"),
+        "sheets": [{"uid": all_sheets[i].UniqueId, "num": all_sheets[i].SheetNumber} for i in indices]
+    }
+    kept = [e for e in recent_entries if set(x.get("uid") for x in e.get("sheets", [])) != key]
+    new_list = ([entry] + kept)[:MAX_RECENT]
+    recent_entries[:] = new_list
+    write_recent_selections(new_list)
+
 sheetset_options = [MANUAL_SELECTION_LABEL] + sheet_set_names_all
 
 # ---------- helper: สร้าง control แบบปลอดภัยสำหรับ .NET 8 hosting ----------
@@ -218,14 +276,19 @@ if last_config:
 
 chk_export_dwg = new_ctrl(CheckBox, Text="Export DWG", Location=Point(360, 49), Size=Size(100, 23), Checked=default_export_dwg)
 chk_export_pdf = new_ctrl(CheckBox, Text="Export PDF", Location=Point(460, 49), Size=Size(100, 23), Checked=default_export_pdf)
-lbl_sheetset_hint = new_ctrl(Label, Text="(เลือก Sheet Set แล้วระบบจะติ๊กชีทให้อัตโนมัติ ปรับเพิ่ม/ลดต่อได้)", Location=Point(560, 50), Size=Size(500, 23), ForeColor=Color.DimGray, Font=Font("Segoe UI", 8))
+lbl_recent = new_ctrl(Label, Text="Recent:", Location=Point(575, 50), Size=Size(50, 23))
+cb_recent = new_ctrl(ComboBox, Location=Point(625, 47), Size=Size(330, 23), DropDownStyle=ComboBoxStyle.DropDownList)
+cb_recent.Items.AddRange(System.Array[System.Object](build_recent_options()))
+cb_recent.SelectedIndex = 0
+lbl_sheetset_hint = new_ctrl(Label, Text="(เลือกแล้วระบบจะติ๊กชีทให้ ปรับเพิ่ม/ลดต่อได้)", Location=Point(965, 50), Size=Size(360, 23), ForeColor=Color.DimGray, Font=Font("Segoe UI", 8))
 
 # 2. โซนเลือก Sheets (ซ้ายมือ)
 lbl_sheets = new_ctrl(Label, Text="Select Sheets to Export:", Location=Point(20, 90), Size=Size(150, 23))
 btn_check_all = new_ctrl(Button, Text="Check All", Location=Point(175, 88), Size=Size(75, 23))
 btn_uncheck_all = new_ctrl(Button, Text="Uncheck All", Location=Point(255, 88), Size=Size(80, 23))
 lbl_selected_count = new_ctrl(Label, Text="Selected: 0 / 0", Location=Point(340, 90), Size=Size(110, 23), ForeColor=Color.DimGray)
-chk_hide_unchecked = new_ctrl(CheckBox, Text="Hide un-checked sheets", Location=Point(460, 91), Size=Size(180, 23))
+chk_hide_unchecked = new_ctrl(CheckBox, Text="Hide un-checked sheets", Location=Point(460, 91), Size=Size(150, 23))
+btn_current_sheet = new_ctrl(Button, Text="Current Sheet", Location=Point(615, 88), Size=Size(95, 23))
 
 txt_search = new_ctrl(TextBox, Location=Point(20, 115), Size=Size(590, 23))
 btn_search = new_ctrl(Button, Text="Search", Location=Point(620, 114), Size=Size(80, 25))
@@ -352,18 +415,103 @@ def uncheck_all_clicked(sender, event):
     refresh_dgv_samples()
 btn_uncheck_all.Click += uncheck_all_clicked
 
-# ---------- เลือก Sheet Set -> ติ๊กชีทที่อยู่ใน Sheet Set นั้นให้อัตโนมัติ ----------
-def apply_sheet_set_selection(sender, event):
-    selected_name = cb_sheetset.SelectedItem
-    if selected_name is None or str(selected_name) == MANUAL_SELECTION_LABEL:
-        return
-    target_indices = set(sheet_set_map.get(str(selected_name), []))
+# ---------- เลือก Sheet Set / Recent -> ติ๊กชีทให้อัตโนมัติ ----------
+is_combo_updating = [False]
+
+def set_combo_index(combo, index):
+    # เปลี่ยน dropdown ด้วยโค้ดโดยไม่ให้ไปสั่ง apply ซ้ำ
+    is_combo_updating[0] = True
+    try:
+        combo.SelectedIndex = index
+    finally:
+        is_combo_updating[0] = False
+
+def apply_target_indices(target_indices):
     for i in range(len(all_sheets)):
         sheet_checked_state[i] = (i in target_indices)
     rebuild_sheet_list(txt_search.Text)
     refresh_dgv_samples()
 
+def resolve_recent_entry(entry):
+    # จับคู่ด้วย UniqueId ก่อน (เปลี่ยนเลขชีทแล้วยังหาเจอ) ไม่เจอค่อยลองจับด้วยเลขชีท
+    indices = []
+    missing = []
+    for e in entry.get("sheets", []):
+        idx = uid_to_index.get(e.get("uid"))
+        if idx is None:
+            idx = num_to_index.get(e.get("num"))
+        if idx is None:
+            missing.append(e.get("num") or "?")
+        else:
+            indices.append(idx)
+    return indices, missing
+
+def apply_sheet_set_selection(sender, event):
+    if is_combo_updating[0]:
+        return
+    if cb_recent.SelectedIndex != 0:
+        set_combo_index(cb_recent, 0)
+    selected_name = cb_sheetset.SelectedItem
+    if selected_name is None or str(selected_name) == MANUAL_SELECTION_LABEL:
+        return
+    apply_target_indices(set(sheet_set_map.get(str(selected_name), [])))
+
 cb_sheetset.SelectedIndexChanged += apply_sheet_set_selection
+
+def apply_recent_selection(sender, event):
+    if is_combo_updating[0]:
+        return
+    pos = cb_recent.SelectedIndex - 1
+    if pos < 0 or pos >= len(recent_entries):
+        return
+    if cb_sheetset.SelectedIndex != 0:
+        set_combo_index(cb_sheetset, 0)  # กลับไป Manual เพราะชุดที่ติ๊กไม่ใช่ Sheet Set แล้ว
+    indices, missing = resolve_recent_entry(recent_entries[pos])
+    apply_target_indices(set(indices))
+    if missing:
+        shown = ", ".join([str(m) for m in missing[:10]])
+        if len(missing) > 10:
+            shown += " ... (+{0})".format(len(missing) - 10)
+        MessageBox.Show("ไม่พบ {0} ชีทจากชุดนี้ในโมเดล (อาจถูกลบไปแล้ว):\n{1}\n\nติ๊กส่วนที่เหลือให้แล้ว".format(len(missing), shown),
+                        "ชีทบางแผ่นหายไป", MessageBoxButtons.OK, MessageBoxIcon.Warning)
+
+cb_recent.SelectedIndexChanged += apply_recent_selection
+
+# ---------- ปุ่ม Current Sheet: ติ๊กชีทที่เปิดอยู่ใน Revit แล้วเลื่อนไปหาให้ ----------
+def get_current_sheet_index():
+    try:
+        v = doc.ActiveView
+    except:
+        return None
+    if v is None:
+        return None
+    if isinstance(v, ViewSheet):
+        idx = uid_to_index.get(v.UniqueId)
+        return idx if idx is not None else num_to_index.get(v.SheetNumber)
+    # ถ้าเปิด view ที่วางอยู่บนชีท ให้ใช้ชีทที่ view นั้นอยู่
+    try:
+        prm = v.get_Parameter(BuiltInParameter.VIEWPORT_SHEET_NUMBER)
+        if prm is not None and prm.HasValue:
+            return num_to_index.get(prm.AsString())
+    except:
+        pass
+    return None
+
+def current_sheet_clicked(sender, event):
+    idx = get_current_sheet_index()
+    if idx is None:
+        MessageBox.Show("view ที่เปิดอยู่ตอนนี้ไม่ใช่ชีท และไม่ได้วางอยู่บนชีทใดๆ ครับ", "ไม่พบชีทปัจจุบัน")
+        return
+    sheet_checked_state[idx] = True
+    rebuild_sheet_list(txt_search.Text)
+    if idx not in displayed_indices and txt_search.Text:
+        txt_search.Text = ""  # ถูกตัวกรอง search บังอยู่ -> ล้างให้เห็น (TextChanged จะ rebuild เอง)
+        rebuild_sheet_list("")
+    if idx in displayed_indices:
+        chk_list_sheets.TopIndex = max(0, displayed_indices.index(idx) - 3)
+    refresh_dgv_samples()
+
+btn_current_sheet.Click += current_sheet_clicked
 
 # 3. โซนจัดสเต็ปการตั้งชื่อ (ขวามือ)
 lbl_naming = new_ctrl(Label, Text="Name Parameters (In Order):", Location=Point(730, 90), Size=Size(250, 23), Anchor=AnchorStyles.Top | AnchorStyles.Right)
@@ -604,6 +752,7 @@ def export_clicked(sender, event):
 
     setup_name = cb_setup.SelectedItem
 
+    add_recent_selection(checked_indices)
     save_last_config({
         "setup": setup_name,
         "output_folder": output_folder,
@@ -721,8 +870,8 @@ btn_cancel.Click += lambda s, e: win.Close()
 # ประกอบชิ้นส่วนลง Form หลัก
 win.Controls.AddRange(System.Array[Control]([
     lbl_setup, cb_setup, lbl_folder, txt_folder, btn_browse,
-    lbl_sheetset, cb_sheetset, chk_export_dwg, chk_export_pdf, lbl_sheetset_hint,
-    lbl_sheets, btn_check_all, btn_uncheck_all, lbl_selected_count, chk_hide_unchecked,
+    lbl_sheetset, cb_sheetset, chk_export_dwg, chk_export_pdf, lbl_recent, cb_recent, lbl_sheetset_hint,
+    lbl_sheets, btn_check_all, btn_uncheck_all, lbl_selected_count, chk_hide_unchecked, btn_current_sheet,
     txt_search, btn_search, chk_list_sheets, lbl_progress, progress_bar,
     lbl_naming, dgv,
     lbl_add, cb_add_param, btn_add_param, btn_remove_row,
