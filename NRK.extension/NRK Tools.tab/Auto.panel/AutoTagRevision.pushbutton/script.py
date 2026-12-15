@@ -1,15 +1,14 @@
 # -*- coding: utf-8 -*-
 """Tag Cloud Loops
 tag Revision Cloud ทีละ "ก้อน" (loop) แม้ทั้งหมดจะเป็น Revision Cloud element เดียว
-1) เลือก Revision Cloud (เลือกไว้ก่อน หรือ pick หลังกดปุ่ม)
-2) เลือก Tag type + รูปแบบการวาง
-3) เครื่องมือจะแยกก้อนของแต่ละ cloud แล้ววาง tag ให้ทีละก้อน
+
+คลิกปกติ  = ทำเลย (เลือก cloud ไว้ = เฉพาะที่เลือก, ไม่ได้เลือก = ทุก cloud ใน view นี้)
+Shift+คลิก = เปลี่ยน Tag type / รูปแบบการวาง (จะจำไว้เป็นค่าเริ่มต้น)
 """
 __title__ = u'Tag\nCloud Loops'
 __author__ = 'NRK'
 
 from pyrevit import revit, DB, forms, script
-from Autodesk.Revit.UI.Selection import ISelectionFilter, ObjectType
 
 doc = revit.doc
 uidoc = revit.uidoc
@@ -22,29 +21,30 @@ TAG_OFFSET_MM = 6.0          # ระยะ tag เหนือก้อน (mm 
 KEY_DIGITS = 4               # ปัดทศนิยมของ endpoint (ft) เพื่อจับว่าเส้นต่อกัน
 
 
-class CloudFilter(ISelectionFilter):
-    def AllowElement(self, e):
-        return isinstance(e, DB.RevisionCloud)
-
-    def AllowReference(self, r, p):
-        return False
-
-
+# ---------------------------------------------------------------- helpers
 def get_clouds():
-    clouds = []
+    """เลือกไว้ = ใช้ที่เลือก, ไม่ได้เลือก = ทุก Revision Cloud ใน view นี้"""
+    sel = []
     for eid in uidoc.Selection.GetElementIds():
         e = doc.GetElement(eid)
         if isinstance(e, DB.RevisionCloud):
-            clouds.append(e)
-    if clouds:
-        return clouds
+            sel.append(e)
+    if sel:
+        return sel
+    return list(DB.FilteredElementCollector(doc, view.Id)
+                .OfClass(DB.RevisionCloud))
+
+
+def elem_name(e):
+    """ชื่อ element (กัน error เรื่อง .Name ใน IronPython บางเวอร์ชัน)"""
     try:
-        refs = uidoc.Selection.PickObjects(
-            ObjectType.Element, CloudFilter(),
-            u'เลือก Revision Cloud (กด Finish เมื่อเสร็จ)')
+        return e.Name
     except Exception:
-        return []
-    return [doc.GetElement(r.ElementId) for r in refs]
+        pass
+    try:
+        return DB.Element.Name.__get__(e)
+    except Exception:
+        return str(e.Id)
 
 
 def get_tag_types():
@@ -53,7 +53,11 @@ def get_tag_types():
            .WhereElementIsElementType())
     types = {}
     for t in col:
-        name = u'{} : {}'.format(t.FamilyName, DB.Element.Name.GetValue(t))
+        try:
+            fam = t.FamilyName
+        except Exception:
+            fam = u''
+        name = u'{} : {}'.format(fam, elem_name(t))
         types[name] = t
     return types
 
@@ -85,13 +89,18 @@ def group_loops(curves):
                 seen[k] = i
 
     groups = {}
+    order = []
     for i, c in enumerate(curves):
-        groups.setdefault(find(i), []).append(c)
-    return list(groups.values())
+        r = find(i)
+        if r not in groups:
+            groups[r] = []
+            order.append(r)
+        groups[r].append(c)
+    return [groups[r] for r in order]
 
 
 def loop_geometry(loop):
-    """คืน (center, top_point) ของก้อน ในระนาบของ view"""
+    """คืน (จุดกลางก้อน, จุดกึ่งกลางขอบบนของก้อน) ในระนาบของ view"""
     origin = view.Origin
     right = view.RightDirection
     up = view.UpDirection
@@ -111,14 +120,13 @@ def loop_geometry(loop):
     uc = (min(us) + max(us)) / 2.0
     vc = (min(vs) + max(vs)) / 2.0
 
-    def to_xyz(u, v):
-        return (origin.Add(right.Multiply(u))
-                      .Add(up.Multiply(v))
-                      .Add(vdir.Multiply(depth)))
-
-    center = to_xyz(uc, vc)
-    top_i = vs.index(max(vs))
-    top_pt = pts[top_i]
+    center = (origin.Add(right.Multiply(uc))
+                    .Add(up.Multiply(vc))
+                    .Add(vdir.Multiply(depth)))
+    # จุดกึ่งกลางแนวนอน ที่ขอบบนสุดของก้อน (tag จะอยู่ตรงกลางเหนือก้อน)
+    top_pt = (origin.Add(right.Multiply(uc))
+                    .Add(up.Multiply(max(vs)))
+                    .Add(vdir.Multiply(depth)))
     return center, top_pt
 
 
@@ -147,37 +155,76 @@ def make_tag(cloud, type_id, head, leader_pt):
         pass
     if use_leader:
         try:
-            tag.LeaderEndCondition = DB.LeaderEndCondition.Free
-            tref = list(tag.GetTaggedReferences())[0]
-            tag.SetLeaderEnd(tref, leader_pt)
+            tag.LeaderEndCondition = DB.LeaderEndCondition.Attached
         except Exception:
             pass
     return tag
 
 
+# ---------------------------------------------------------------- settings
+try:
+    SHIFT = bool(__shiftclick__)
+except NameError:
+    SHIFT = False
+
+MODES = [('above', MODE_ABOVE), ('center', MODE_CENTER)]
+KEY2MODE = dict(MODES)
+MODE2KEY = dict((v, k) for k, v in MODES)
+
+cfg = script.get_config('tag_cloud_loops')
+
+
+def cfg_get(name):
+    try:
+        return getattr(cfg, name, None)
+    except Exception:
+        return None
+
+
+def cfg_set(name, value):
+    try:
+        setattr(cfg, name, value)
+        script.save_config()
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- main
 clouds = get_clouds()
 if not clouds:
-    script.exit()
+    forms.alert(u'ไม่พบ Revision Cloud ใน view นี้', exitscript=True)
 
 types = get_tag_types()
 if not types:
     forms.alert(u'ไม่พบ Revision Cloud Tag ในโปรเจกต์ (ต้อง Load family ก่อน)',
                 exitscript=True)
 
+# tag type: มีชนิดเดียว = ใช้เลย / เคยเลือกไว้ = ใช้ซ้ำ / ไม่งั้นถามครั้งเดียว
 if len(types) == 1:
     tag_type = list(types.values())[0]
 else:
-    name = forms.SelectFromList.show(
-        sorted(types.keys()), title=u'เลือก Tag type', multiselect=False)
-    if not name:
-        script.exit()
-    tag_type = types[name]
+    saved = cfg_get('tag_type')
+    if saved in types and not SHIFT:
+        tag_type = types[saved]
+    else:
+        name = forms.SelectFromList.show(
+            sorted(types.keys()), title=u'เลือก Tag type (จะจำไว้)',
+            multiselect=False)
+        if not name:
+            script.exit()
+        tag_type = types[name]
+        cfg_set('tag_type', name)
 
-mode = forms.CommandSwitchWindow.show(
-    [MODE_ABOVE, MODE_CENTER], message=u'วาง tag แบบไหน?')
-if not mode:
-    script.exit()
+# รูปแบบการวาง: ค่าเริ่มต้น = เหนือก้อน + leader
+mode = KEY2MODE.get(cfg_get('mode'), MODE_ABOVE)
+if SHIFT:
+    picked = forms.CommandSwitchWindow.show(
+        [MODE_ABOVE, MODE_CENTER],
+        message=u'วาง tag แบบไหน? (จะจำไว้เป็นค่าเริ่มต้น)')
+    if not picked:
+        script.exit()
+    mode = picked
+    cfg_set('mode', MODE2KEY[mode])
 
 scale = view.Scale if view.Scale else 100
 offset_ft = (TAG_OFFSET_MM / 304.8) * scale
@@ -192,12 +239,11 @@ with revit.Transaction(u'Tag Revision Cloud Loops'):
             report.append([cid, '-', u'ข้าม: cloud ไม่ได้อยู่ใน view ปัจจุบัน'])
             continue
         try:
-            curves = list(cloud.GetSketchCurves())
+            loops = group_loops(cloud.GetSketchCurves())
         except Exception as ex:
             report.append([cid, '-', u'อ่านเส้นของ cloud ไม่ได้: {}'.format(ex)])
             continue
 
-        loops = group_loops(curves)
         already = existing_tag_count(cloud)
         if already >= len(loops):
             report.append([cid, len(loops),
@@ -215,11 +261,11 @@ with revit.Transaction(u'Tag Revision Cloud Loops'):
                     make_tag(cloud, tag_type.Id, center, None)
                 done += 1
             except Exception as ex:
-                report.append([cid, '-', u'วาง tag ไม่ได้: {}'.format(ex)])
+                report.append([cid, len(loops), u'วาง tag ไม่ได้: {}'.format(ex)])
         total += done
-        report.append([cid, len(loops), u'วาง tag {} ตัว'.format(done)])
 
-output.print_md(u'## Tag Cloud Loops')
-output.print_table(table_data=report,
-                   columns=[u'Cloud Id', u'จำนวนก้อน', u'ผล'])
-output.print_md(u'**รวมวาง tag ทั้งหมด {} ตัว**'.format(total))
+# เงียบถ้าเรียบร้อย / เปิดตารางเฉพาะตอนมีรายการที่ข้ามหรือวางไม่ได้
+if report:
+    output.print_md(u'## Tag Cloud Loops: วาง tag {} ตัว (มีรายการให้ตรวจ)'.format(total))
+    output.print_table(table_data=report,
+                       columns=[u'Cloud Id', u'จำนวนก้อน', u'ผล'])
